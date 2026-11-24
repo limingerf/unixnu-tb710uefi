@@ -1,0 +1,41 @@
+##
+# TB710FU 电池 / 充电 DXE（SPMI PMIC 充电器块，只读）
+#
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = Tb710fuBatteryDxe
+  FILE_GUID                      = FF2BEBBC-43E9-4CDF-821C-398D227C462A
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = InitializeTb710fuBattery
+
+[Sources]
+  Tb710fuBatteryDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  tb710fuPkg/tb710fuPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  PcdLib
+  Tb710fuPmicLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Protocols]
+  gTb710fuBatteryProtocolGuid       ## PRODUCES
+  gTb710fuChargerProtocolGuid       ## PRODUCES
+
+[FixedPcd]
+  gTb710fuPkgTokenSpaceGuid.PcdPmicChargerSid
+  gTb710fuPkgTokenSpaceGuid.PcdPmicChargerPeripheralBase
+
+[Depex]
+  TRUE

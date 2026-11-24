@@ -1,0 +1,45 @@
+##
+# TB710FU UFS DXE（自包含 UFSHCI 读写 + BlockIo）
+#
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = Tb710fuUfsDxe
+  FILE_GUID                      = EF477F3D-54AD-42B3-B370-67267672935C
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = InitializeTb710fuUfs
+
+[Sources]
+  Tb710fuUfsDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  tb710fuPkg/tb710fuPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  IoLib
+  MemoryAllocationLib
+  PcdLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Protocols]
+  gEfiBlockIoProtocolGuid           ## PRODUCES
+  gEfiDevicePathProtocolGuid        ## PRODUCES
+
+[FixedPcd]
+  gTb710fuPkgTokenSpaceGuid.PcdUfsHostControllerBase
+  gTb710fuPkgTokenSpaceGuid.PcdUfsHostControllerSize
+  gTb710fuPkgTokenSpaceGuid.PcdUfsEnableSelfInit
+  gTb710fuPkgTokenSpaceGuid.PcdUfsAllowWrite
+
+[Depex]
+  TRUE

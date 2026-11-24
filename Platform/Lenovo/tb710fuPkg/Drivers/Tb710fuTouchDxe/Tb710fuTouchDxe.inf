@@ -1,0 +1,46 @@
+##
+# TB710FU 触控 DXE（NT36532 over SPI4，轮询，发布触点协议）
+#
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = Tb710fuTouchDxe
+  FILE_GUID                      = 27283751-03E5-41B8-BD16-19CB5C7798AE
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = InitializeTb710fuTouch
+
+[Sources]
+  Tb710fuTouchDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  tb710fuPkg/tb710fuPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  MemoryAllocationLib
+  PcdLib
+  Tb710fuSpiLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Protocols]
+  gTb710fuTouchProtocolGuid         ## PRODUCES
+
+[FixedPcd]
+  gTb710fuPkgTokenSpaceGuid.PcdTouchSpiBase
+  gTb710fuPkgTokenSpaceGuid.PcdTouchSpiSize
+  gTb710fuPkgTokenSpaceGuid.PcdTouchIrqGpio
+  gTb710fuPkgTokenSpaceGuid.PcdTouchSpiFrequencyHz
+  gTb710fuPkgTokenSpaceGuid.PcdTouchMaxX
+  gTb710fuPkgTokenSpaceGuid.PcdTouchMaxY
+
+[Depex]
+  TRUE

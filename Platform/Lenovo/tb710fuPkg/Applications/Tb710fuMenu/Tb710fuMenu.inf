@@ -1,0 +1,51 @@
+##
+# TB710FU 中文设置界面
+#
+# 说明：FILE_GUID 故意复用 PcdBootManagerMenuFile 的 UiApp GUID
+# {EE5BC2DC-67F2-4D95-B1D5-F81B2039D11D}，BDS 会把它当作启动菜单执行，
+# 从而不必修改 BdsDxe 的 PCD。
+#
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = Tb710fuMenu
+  FILE_GUID                      = EE5BC2DC-67F2-4D95-B1D5-F81B2039D11D
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = UefiMain
+
+[Sources]
+  Tb710fuMenu.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  tb710fuPkg/tb710fuPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  MemoryAllocationLib
+  PcdLib
+  PrintLib
+  Tb710fuBootSlotLib
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  UefiLib
+  UefiRuntimeServicesTableLib
+
+[Protocols]
+  gEfiGraphicsOutputProtocolGuid    ## CONSUMES
+  gEfiSerialIoProtocolGuid          ## CONSUMES
+  gTb710fuKeyProtocolGuid           ## CONSUMES
+  gTb710fuTouchProtocolGuid         ## CONSUMES
+  gTb710fuBatteryProtocolGuid       ## CONSUMES
+
+[FixedPcd]
+  gTb710fuPkgTokenSpaceGuid.PcdMenuTimeoutSeconds
+  gTb710fuPkgTokenSpaceGuid.PcdUiLanguageChinese
+
+[Depex]
+  TRUE

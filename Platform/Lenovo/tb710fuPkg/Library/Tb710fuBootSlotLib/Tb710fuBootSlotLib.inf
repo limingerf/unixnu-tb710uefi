@@ -1,0 +1,39 @@
+##
+# TB710FU A/B 槽位读写库（GPT 属性 + CRC 重算 + 一次性切槽记录）
+#
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = Tb710fuBootSlotLib
+  FILE_GUID                      = 82F08002-3844-4533-9826-CCAF852FED19
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = Tb710fuBootSlotLib|DXE_DRIVER UEFI_APPLICATION DXE_RUNTIME_DRIVER
+
+[Sources]
+  Tb710fuBootSlotLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  tb710fuPkg/tb710fuPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  MemoryAllocationLib
+  PrintLib
+  UefiBootServicesTableLib
+  UefiLib
+  UefiRuntimeServicesTableLib
+
+[Protocols]
+  gEfiBlockIoProtocolGuid
+  gEfiDiskIoProtocolGuid
+  gEfiSimpleFileSystemProtocolGuid
+
+[Guids]
+  gEfiPartTypeUnusedGuid
+  gTb710fuOneShotSlotVariableGuid

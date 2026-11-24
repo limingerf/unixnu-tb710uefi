@@ -1,0 +1,4 @@
+Build/
+*.o
+*.obj
+__pycache__/

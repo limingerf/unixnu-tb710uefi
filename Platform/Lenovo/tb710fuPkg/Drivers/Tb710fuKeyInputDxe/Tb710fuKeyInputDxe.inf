@@ -1,0 +1,47 @@
+##
+# TB710FU 按键 DXE（PMIC 采样 → 按键协议 + SimpleTextIn）
+#
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = Tb710fuKeyInputDxe
+  FILE_GUID                      = EFCE7BDE-D696-493A-9512-0FC1A0C79111
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = InitializeTb710fuKeys
+
+[Sources]
+  Tb710fuKeyInputDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  tb710fuPkg/tb710fuPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  MemoryAllocationLib
+  PcdLib
+  Tb710fuPmicLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Protocols]
+  gEfiDevicePathProtocolGuid        ## PRODUCES
+  gEfiSimpleTextInProtocolGuid      ## PRODUCES
+  gEfiSimpleTextInputExProtocolGuid    ## PRODUCES
+  gTb710fuKeyProtocolGuid           ## PRODUCES
+
+[FixedPcd]
+  gTb710fuPkgTokenSpaceGuid.PcdPmk8550PonSid
+  gTb710fuPkgTokenSpaceGuid.PcdPmk8550PonPeripheral
+  gTb710fuPkgTokenSpaceGuid.PcdPm8550GpioSid
+  gTb710fuPkgTokenSpaceGuid.PcdPm8550VolumeUpPeripheral
+
+[Depex]
+  TRUE

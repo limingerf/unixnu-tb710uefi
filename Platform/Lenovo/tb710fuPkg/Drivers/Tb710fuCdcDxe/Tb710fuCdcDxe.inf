@@ -1,0 +1,43 @@
+##
+# TB710FU USB CDC-ACM 串口 DXE（USB 设备协议客户端 + SerialIo）
+#
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = Tb710fuCdcDxe
+  FILE_GUID                      = 99B1893D-53E7-439A-AE46-762BE73579FF
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = InitializeTb710fuCdc
+
+[Sources]
+  Tb710fuCdcDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  tb710fuPkg/tb710fuPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  MemoryAllocationLib
+  PcdLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Protocols]
+  gEfiSerialIoProtocolGuid          ## PRODUCES
+  gUsbDeviceProtocolGuid            ## CONSUMES
+
+[FixedPcd]
+  gTb710fuPkgTokenSpaceGuid.PcdUsbCdcEnable
+  gTb710fuPkgTokenSpaceGuid.PcdUsbCdcVendorId
+  gTb710fuPkgTokenSpaceGuid.PcdUsbCdcProductId
+
+[Depex]
+  TRUE

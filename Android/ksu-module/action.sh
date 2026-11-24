@@ -1,0 +1,56 @@
+#!/system/bin/sh
+# KernelSU/Magisk 模块 Action：开启/关闭“重启进 UEFI 菜单”的自动驻留。
+#
+#   当前启用 -> 点一下 = 关闭（写 disabled 标志），系统回到普通单系统行为
+#   当前关闭 -> 点一下 = 启用，并立刻把活动槽指向 UEFI 槽
+#
+# 详细状态与日志：/data/local/tmp/unixnu_slotarm.log
+
+MODDIR=${0%/*}
+LOG=/data/local/tmp/unixnu_slotarm.log
+FLAG_DIR=/data/adb/unixnu_dualboot
+DISABLE=$FLAG_DIR/disabled
+BOOTCTL=$MODDIR/bootctl
+MARKER=tb710fu-unixnu
+
+log() { echo "$(date '+%m-%d %H:%M:%S') $*" >>"$LOG"; }
+
+mkdir -p "$FLAG_DIR" 2>/dev/null
+
+CUR=$(getprop ro.boot.slot_suffix)
+case "$CUR" in
+  _a) TARGET=1; UEFI=_b ;;
+  _b) TARGET=0; UEFI=_a ;;
+  *)  echo "! 无法识别当前槽位 ($CUR)"; exit 1 ;;
+esac
+
+if [ -f "$DISABLE" ]; then
+  rm -f "$DISABLE"
+  echo "- 已启用槽位驻留"
+else
+  touch "$DISABLE"
+  echo "- 已关闭槽位驻留（重启将停留在当前系统）"
+  echo "  重新开启：再点一次 Action"
+  exit 0
+fi
+
+[ -x "$BOOTCTL" ] || { echo "! 模块内缺少 bootctl"; exit 1; }
+
+PART=/dev/block/by-name/boot$UEFI
+[ -e "$PART" ] || { echo "! 找不到 $PART"; exit 1; }
+SIG=0
+dd if="$PART" bs=1 skip=40 count=4 2>/dev/null | grep -q '_FVH' && SIG=1
+head -c 2 "$PART" 2>/dev/null | grep -q 'MZ' && SIG=1
+dd if="$PART" bs=1048576 count=8 2>/dev/null | grep -aq "$MARKER" && SIG=1
+[ "$SIG" = 1 ] || { echo "! $PART 既不是 FV 也不是 PE，判定不是本项目的 UniXNU 固件"; exit 1; }
+
+echo "- 当前槽位 $CUR，UEFI 槽 $UEFI"
+if "$BOOTCTL" set-active-boot-slot "$TARGET"; then
+  log "action: set-active-boot-slot $TARGET 成功"
+  echo "- 已指向 UEFI 槽，重启即进入菜单"
+  echo "- 日志：$LOG"
+else
+  log "action: set-active-boot-slot $TARGET 失败"
+  echo "! 切换失败，未改变现有槽位"
+  exit 1
+fi

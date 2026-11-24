@@ -1,0 +1,34 @@
+##
+# TB710FU 启动槽位 DXE（BDS 之前消费一次性切槽记录）
+#
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = Tb710fuSlotDxe
+  FILE_GUID                      = 3C4F53A8-0B5E-4D1B-9F1E-2B4B6E9C7A21
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = InitializeTb710fuSlot
+
+[Sources]
+  Tb710fuSlotDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  tb710fuPkg/tb710fuPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  DebugLib
+  Tb710fuBootSlotLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Guids]
+  gTb710fuOneShotSlotVariableGuid
+
+[Depex]
+  TRUE

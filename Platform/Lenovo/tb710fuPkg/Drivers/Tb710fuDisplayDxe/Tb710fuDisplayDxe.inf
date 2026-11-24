@@ -1,0 +1,46 @@
+##
+# TB710FU 显示 DXE（GOP over ABL 扫描输出）
+#
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = Tb710fuDisplayDxe
+  FILE_GUID                      = 22127245-CC61-49A4-8FBC-1A04083971AC
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = InitializeTb710fuDisplay
+
+[Sources]
+  Tb710fuDisplayDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  SiliciumPkg/SiliciumPkg.dec
+  tb710fuPkg/tb710fuPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  FrameBufferBltLib
+  MemoryAllocationLib
+  MemoryMapLib
+  PcdLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Protocols]
+  gEfiGraphicsOutputProtocolGuid    ## PRODUCES
+  gEfiDevicePathProtocolGuid        ## PRODUCES
+
+[FixedPcd]
+  gTb710fuPkgTokenSpaceGuid.PcdPanelWidth
+  gTb710fuPkgTokenSpaceGuid.PcdPanelHeight
+  gTb710fuPkgTokenSpaceGuid.PcdPanelStridePixels
+  gTb710fuPkgTokenSpaceGuid.PcdPanelColorDepth
+
+[Depex]
+  TRUE

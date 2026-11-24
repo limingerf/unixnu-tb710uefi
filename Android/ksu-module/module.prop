@@ -1,0 +1,6 @@
+id=unixnu_tb710fu_slotarm
+name=UniXNU TB710FU 槽位驻留
+version=v1.0
+versionCode=1
+author=limingerf
+description=安卓开机后把活动槽指向 UEFI 槽（boot_b），使任何重启都进入 UEFI 菜单；再配合 UEFI 菜单里的“启动安卓”实现双系统自由切换。禁用后回到普通单系统行为。

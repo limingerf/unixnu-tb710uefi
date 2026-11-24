@@ -1,0 +1,34 @@
+##
+# TB710FU SPMI 只读访问库
+#
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = Tb710fuPmicLib
+  FILE_GUID                      = D9415EEC-EA73-4577-A5D5-83F098645F65
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = Tb710fuPmicLib
+
+[Sources]
+  Tb710fuPmicLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  tb710fuPkg/tb710fuPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  IoLib
+  MemoryAllocationLib
+  PcdLib
+
+[FixedPcd]
+  gTb710fuPkgTokenSpaceGuid.PcdSpmiArbiterCoreBase
+  gTb710fuPkgTokenSpaceGuid.PcdSpmiArbiterObsBase
+  gTb710fuPkgTokenSpaceGuid.PcdSpmiOwnershipWindowBase
+  gTb710fuPkgTokenSpaceGuid.PcdSpmiExecutionEnvironment

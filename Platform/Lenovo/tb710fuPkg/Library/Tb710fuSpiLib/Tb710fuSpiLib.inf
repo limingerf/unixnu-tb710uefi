@@ -1,0 +1,26 @@
+##
+# TB710FU QUPv3 GENI SPI 主控库
+#
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = Tb710fuSpiLib
+  FILE_GUID                      = 6D83E5A4-9B04-4E59-B148-81AA0BC3AB98
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = Tb710fuSpiLib
+
+[Sources]
+  Tb710fuSpiLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  tb710fuPkg/tb710fuPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  DebugLib
+  IoLib
+  TimerLib
