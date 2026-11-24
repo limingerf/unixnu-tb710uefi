@@ -93,10 +93,14 @@
 //
 // [DTS] 本机设备树没有独立的电量计/充电器节点，电源信息由 PM8550 /
 //       PM8550B 的 SPMI 充电器块提供，因此 UEFI 侧只能走 SPMI。
-// [TBD] 充电器块所属 SID 与外设基址没有实机证据：默认 SID 2 / 0x1000，
-//       驱动必须对读回值做合理性检查（2.5V..5.2V），否则报不可用。
+// [DTS] 充电 PMIC 是 PM8550B：sm8650-lenovo-tb710fu.dts 引用 pm8550b.dtsi，
+//       其中 `pmic@7`（reg = <0x7 SPMI_USID>）即 PM8550B，故 SID = 7。
+// [推断] 充电外设基址 0x1000 是 Qualcomm PMIC charger 块的通用布局，
+//       主线没有直接用 SPMI 读充电器的驱动（走 pmic-glink 由 ADSP 提供），
+//       所以基址与寄存器偏移仍无逐板证据。驱动必须对读回值做合理性检查
+//       （2.5V..5.2V），否则报"不可用"，不编造数值。
 //
-#define TB710FU_PMIC_CHARGER_SID        2U
+#define TB710FU_PMIC_CHARGER_SID        7U
 #define TB710FU_PMIC_CHARGER_BASE       0x1000U
 
 //

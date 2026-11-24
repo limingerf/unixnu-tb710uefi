@@ -81,7 +81,7 @@
   gTb710fuPkgTokenSpaceGuid.PcdPm8550VolumeUpPeripheral|0x008D|UINT16|0x00000017
 
   ## 电池 / 充电（SPMI PMIC 充电器块，需实机标定后确认）
-  gTb710fuPkgTokenSpaceGuid.PcdPmicChargerSid|2|UINT8|0x00000020
+  gTb710fuPkgTokenSpaceGuid.PcdPmicChargerSid|7|UINT8|0x00000020
   gTb710fuPkgTokenSpaceGuid.PcdPmicChargerPeripheralBase|0x1000|UINT16|0x00000021
   gTb710fuPkgTokenSpaceGuid.PcdBatteryCapacityLowMv|3400|UINT16|0x00000022
   gTb710fuPkgTokenSpaceGuid.PcdBatteryCapacityHighMv|4350|UINT16|0x00000023

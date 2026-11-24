@@ -14,7 +14,7 @@
 | 全平台编译（CLANGPDB / AARCH64 / DEBUG） | ✅ 已产出 `Artifacts/SILICIUM_UEFI.fd`（3,145,728 字节，0xA7100000） |
 | 中文界面（自绘点阵字库 241 字形 / 两档字号） | ✅ 已编入 |
 | 显示（复用 ABL 扫描输出发布 GOP，3200x2000 / 32bpp） | ✅ 已编入 |
-| 电池 / 充电（SPMI PMIC 只读，fail-closed） | ✅ 已编入，充电器块地址仍标 [TBD] |
+| 电池 / 充电（PM8550B SPMI 只读，fail-closed） | ✅ 已编入；SID=7 来自主线 DTS，外设基址仍为推断 |
 | 触控（NT36532 轮询） | ✅ 已编入 |
 | 按键（SPMI 采样 + SimpleTextIn/InputEx） | ✅ 已编入 |
 | UFS（自写 UFSHCI + BlockIo，含写后回读校验） | ✅ 已编入 |
@@ -99,16 +99,42 @@ fastboot --set-active=b
 ## 风险与已知限制
 
 - **未实机验证**：所有驱动只经过编译，未在 TB710FU 上跑过；首次上机建议先确认 EDL 可用。
-- **显示**：不自初始化面板（NT36532 + DSC 参数表不在开源范围内），依赖 ABL 已点亮；读回异常时拒绝发布 GOP。
-- **充电器块**：PMIC 充电器 SID/基址无实机证据，标 [TBD]；读不到就显示“不可用”，不编造数值。
+- **显示**：不自初始化面板（NT36532 双 DSI + DSC），依赖 ABL 已点亮；读回异常时拒绝发布 GOP。
+  主线 DTS 已确认面板挂在 `mdss_dsi0/dsi1`（dual-DSI、sync），reset 为 TLMM 133，
+  偏压 AW37504 在 i2c6@0x3e（TLMM 90/91），背光 SY7758 在 i2c6@0x2e；
+  但 DSC 初始化序列未上游，故 UEFI 侧暂不自初始化。
+- **充电器块**：充电 PMIC 是 **PM8550B（SPMI SID 7，来自 `pm8550b.dtsi` 的 `pmic@7`）**；
+  外设基址 0x1000 与寄存器偏移仍是 Qualcomm 充电块惯例，无逐板证据。
+  主线把电池/充电交给 `pmic-glink`（ADSP QMI），UEFI 预启动阶段拿不到这条通道，
+  因此只能读 SPMI 充电器寄存器；读不到就显示“不可用”，不编造数值。
 - **写 GPT**：`PcdUfsAllowWrite` 默认允许写，切槽依赖它；如只想读，可改 PCD 后重编。
 - **recovery**：本机 ABL 强制复用 boot 槽内核，TWRP 在 b 槽起不来，故不走 recovery 方案。
+
+## 与 Linux 主线对照
+
+硬件事实以 [SpendyYT/tb710fu-linux](https://github.com/SpendyYT/tb710fu-linux)
+（SM8650 主线树，设备树 `sm8650-lenovo-tb710fu.dts`）为准，状态表见
+[SpendyYT/tb710fu-mainline](https://github.com/SpendyYT/tb710fu-mainline)。
+
+| 部件 | 主线结论 | 本固件做法 |
+|---|---|---|
+| 面板 | `lenovo,nt36532-wqhd`，`mdss_dsi0+dsi1` 双 DSI sync，reset TLMM 133 | 复用 ABL 点亮，只发布 GOP |
+| 背光 / 偏压 | SY7758 `i2c6@0x2e`；AW37504 `i2c6@0x3e`，TLMM 90/91 | 不碰，沿用 ABL 设置 |
+| 触控 | `novatek,NVT-ts-spi` 走 **SPI4 @0x00A90000**，IRQ TLMM 162，9.6 MHz | 与 DTS 一致（轮询模式） |
+| 按键 | Volume Up = PM8550 GPIO6（SID 1）；Volume Down = PMK8550 PON resin | 与 DTS 一致 |
+| 充电 / 电池 | 充电 PMIC 为 **PM8550B（SID 7）**；电池经 `pmic-glink` 由 ADSP 提供 | SPMI 只读充电器块，SID 已按 DTS 修正为 7 |
+| UFS / USB | UFSHCI 0x01D84000，DWC3 0x0A600000 | 自写 UFS BlockIo + CDC-ACM |
+| 键盘 / 手写笔 / 传感器 / 摄像头 | 主线也标 ❌ | 不在 UEFI 范围 |
 
 ## 参考
 
 - Mu-Silicium（EDK2 基座）：https://github.com/Project-Silicium/Mu-Silicium
 - UniXNU-tb710fu（同机型 Linux/UEFI 移植记录）：https://github.com/limingerf/UniXNU-tb710fu
 - TB710FU recovery 设备树：https://github.com/morannlx/adnroid_device_TB710FU_recovery
+- **Linux 主线树（硬件事实来源）**：https://github.com/SpendyYT/tb710fu-linux
+- **主线功能状态**：https://github.com/SpendyYT/tb710fu-mainline
+- **主线固件包（panel/touch 固件等）**：https://github.com/SpendyYT/linux-firmware-tb710fu
+- **pmOS 设备包**：https://github.com/SpendyYT/device-lenovo-tb710fu
 - 双系统机制参考（dizi 实测）：`vildangil/UniXNU-Dizi-Ruan` 的 `dualboot/ksu-module`
 
 ## 许可
