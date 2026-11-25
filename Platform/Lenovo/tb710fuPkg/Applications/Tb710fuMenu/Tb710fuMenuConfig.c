@@ -108,8 +108,11 @@ MapAction (
   if ((AsciiStrCmp (Action, "shutdown") == 0) || (AsciiStrCmp (Action, "poweroff") == 0)) {
     return TB710FU_ACTION_SHUTDOWN;
   }
-  if ((AsciiStrCmp (Action, "exit") == 0) || (AsciiStrCmp (Action, "boot") == 0) ||
-      (AsciiStrCmp (Action, "android") == 0)) {
+  if ((AsciiStrCmp (Action, "permanent") == 0) || (AsciiStrCmp (Action, "android") == 0) ||
+      (AsciiStrCmp (Action, "switch") == 0)) {
+    return TB710FU_ACTION_PERMANENT;
+  }
+  if ((AsciiStrCmp (Action, "exit") == 0) || (AsciiStrCmp (Action, "boot") == 0)) {
     return TB710FU_ACTION_BOOT;
   }
 
