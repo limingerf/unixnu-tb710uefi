@@ -643,7 +643,7 @@ DrawFooter (
   DrawText (L"音量上/下：移动选择　电源键：确认　触屏：点选", LAYOUT_MARGIN, mHeight - 62, COLOR_DIM, FONT_BODY);
 
   if (SecondsLeft != 0xFFFFFFFF) {
-    UnicodeSPrint (Buffer, sizeof (Buffer), L"%d 秒后自动启动系统", SecondsLeft);
+    UnicodeSPrint (Buffer, sizeof (Buffer), L"%d 秒后自动进入安卓", SecondsLeft);
     DrawTextRight (Buffer, mWidth - LAYOUT_MARGIN, mHeight - 62, COLOR_WARN, FONT_BODY);
   } else {
     DrawTextRight (L"已暂停自动启动", mWidth - LAYOUT_MARGIN, mHeight - 62, COLOR_DIM, FONT_BODY);
@@ -1118,8 +1118,9 @@ UefiMain (
     ElapsedMs += 10;
 
     if (!PendingConfirm && (TimeoutMs != 0) && (ElapsedMs >= TimeoutMs)) {
-      DEBUG ((DEBUG_INFO, "Tb710fuMenu: 超时，自动启动\n"));
-      return EFI_SUCCESS;
+      DEBUG ((DEBUG_INFO, "Tb710fuMenu: 超时无操作，自动进入安卓\n"));
+      DoSlotSwitch ();
+      return EFI_SUCCESS;   // DoSlotSwitch 内部已复位，正常不会走到这里
     }
 
     if (!PendingConfirm) {

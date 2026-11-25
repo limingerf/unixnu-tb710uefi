@@ -66,7 +66,7 @@
   gTb710fuPkgTokenSpaceGuid.PcdUiLanguageChinese|1|UINT8|0x00000005
 
   ## 开机进菜单的超时秒数（0 = 一直等待）
-  gTb710fuPkgTokenSpaceGuid.PcdMenuTimeoutSeconds|5|UINT16|0x00000006
+  gTb710fuPkgTokenSpaceGuid.PcdMenuTimeoutSeconds|10|UINT16|0x00000007
 
   ## SPMI 仲裁器
   gTb710fuPkgTokenSpaceGuid.PcdSpmiArbiterCoreBase|0x0C400000|UINT64|0x00000010
