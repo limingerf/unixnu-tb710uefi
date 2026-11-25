@@ -501,6 +501,103 @@ Tb710fuSlotDetectUefiSlot (
   return EFI_NOT_FOUND;
 }
 
+
+/**
+  写 Android bootloader_message（BCB）到 misc 分区。
+  保留结构体其余字节，只清 command/status 并按参数填写。
+**/
+EFI_STATUS
+EFIAPI
+Tb710fuBootSlotWriteBcb (
+  IN CONST CHAR8  *Command,
+  IN CONST CHAR8  *RecoveryArgs OPTIONAL
+  )
+{
+  EFI_STATUS                 Status;
+  EFI_HANDLE                 *Handles;
+  UINTN                      HandleCount;
+  UINTN                      Index;
+  EFI_BLOCK_IO_PROTOCOL      *BlockIo;
+  EFI_DISK_IO_PROTOCOL       *DiskIo;
+  EFI_PARTITION_TABLE_HEADER Header;
+  EFI_PARTITION_ENTRY        *Entries;
+  UINTN                      EntriesSize;
+  UINTN                      EntryIndex;
+  UINT64                     StartLba;
+  UINT8                      *Buffer;
+  CHAR8                      NameAscii[36];
+  BOOLEAN                    Found;
+
+  if (Command == NULL) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &HandleCount, &Handles);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  Found  = FALSE;
+  StartLba = 0;
+  for (Index = 0; Index < HandleCount && !Found; Index++) {
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&BlockIo))) {
+      continue;
+    }
+    if ((BlockIo->Media == NULL) || BlockIo->Media->LogicalPartition) {
+      continue;
+    }
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiDiskIoProtocolGuid, (VOID **)&DiskIo))) {
+      continue;
+    }
+    if (EFI_ERROR (ReadGptHeader (DiskIo, BlockIo, 1, &Header)) ||
+        EFI_ERROR (ReadEntries (DiskIo, BlockIo, &Header, &Entries, &EntriesSize))) {
+      continue;
+    }
+    for (EntryIndex = 0; EntryIndex < Header.NumberOfPartitionEntries; EntryIndex++) {
+      if (IsZeroGuid (&Entries[EntryIndex].PartitionTypeGUID)) {
+        continue;
+      }
+      PartitionNameToAscii (Entries[EntryIndex].PartitionName, NameAscii, sizeof (NameAscii));
+      if (AsciiStrCmp (NameAscii, "misc") == 0) {
+        StartLba = Entries[EntryIndex].StartingLBA;
+        Found    = TRUE;
+        break;
+      }
+    }
+    FreePool (Entries);
+    if (!Found) {
+      continue;
+    }
+
+    Buffer = AllocateZeroPool (4096);
+    if (Buffer == NULL) {
+      FreePool (Handles);
+      return EFI_OUT_OF_RESOURCES;
+    }
+
+    Status = GptReadBytes (DiskIo, BlockIo, MultU64x32 (StartLba, GPT_LBA_BYTES), 4096, Buffer);
+    if (!EFI_ERROR (Status)) {
+      // command[32] @0, status[32] @32, recovery[768] @64
+      ZeroMem (Buffer, 64 + 768);
+      AsciiStrnCpyS ((CHAR8 *)Buffer, 32, Command, 31);
+      if (RecoveryArgs != NULL) {
+        AsciiStrnCpyS ((CHAR8 *)Buffer + 64, 768, RecoveryArgs, 767);
+      }
+      Status = GptWriteBytes (DiskIo, BlockIo, MultU64x32 (StartLba, GPT_LBA_BYTES), 4096, Buffer);
+      if (!EFI_ERROR (Status) && (BlockIo->FlushBlocks != NULL)) {
+        BlockIo->FlushBlocks (BlockIo);
+      }
+    }
+    FreePool (Buffer);
+  }
+  FreePool (Handles);
+
+  if (!Found) {
+    return EFI_NOT_FOUND;
+  }
+  return Status;
+}
+
 EFI_STATUS
 EFIAPI
 Tb710fuSlotQuery (

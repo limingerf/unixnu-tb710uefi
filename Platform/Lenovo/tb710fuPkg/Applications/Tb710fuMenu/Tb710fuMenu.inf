@@ -22,6 +22,7 @@
   MdePkg/MdePkg.dec
   MdeModulePkg/MdeModulePkg.dec
   tb710fuPkg/tb710fuPkg.dec
+  QcomPkg/QcomPkg.dec
 
 [LibraryClasses]
   BaseLib
@@ -43,6 +44,7 @@
   gTb710fuTouchProtocolGuid         ## CONSUMES
   gTb710fuBatteryProtocolGuid       ## CONSUMES
   gTb710fuPanelPowerProtocolGuid    ## CONSUMES
+  gQcomScmProtocolGuid              ## CONSUMES
 
 [FixedPcd]
   gTb710fuPkgTokenSpaceGuid.PcdMenuTimeoutSeconds

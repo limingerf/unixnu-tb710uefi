@@ -28,6 +28,8 @@
 
 #include <Protocol/GraphicsOutput.h>
 #include <Protocol/SerialIo.h>
+#include <Protocol/EFIScm.h>
+#include <Protocol/scm_sip_interface.h>
 
 #include "Library/Tb710fuBootSlotLib.h"
 #include "Protocol/Tb710fuBattery.h"
@@ -61,8 +63,12 @@
 
 typedef enum {
   ACTION_BOOT = 0,
-  ACTION_ONESHOT,
   ACTION_PERMANENT,
+  ACTION_FASTBOOTD,
+  ACTION_FASTBOOT,
+  ACTION_RECOVERY,
+  ACTION_EDL,
+  ACTION_ONESHOT,
   ACTION_CDC,
   ACTION_REBOOT,
   ACTION_SHUTDOWN,
@@ -78,8 +84,12 @@ typedef struct {
 STATIC CONST MENU_ITEM  mItems[] = {
   { L"启动系统",        L"继续当前启动链（UniXNU / 已安装系统）",      ACTION_BOOT      },
   { L"启动安卓",        L"切到安卓槽并重启；安卓开机后自动切回本固件",  ACTION_PERMANENT },
+  { L"Fastbootd（A槽）", L"切 A 槽并写 BCB，重启进用户态 fastbootd",    ACTION_FASTBOOTD },
+  { L"Fastboot（引导器）", L"写 bootonce-bootloader，重启进 ABL fastboot", ACTION_FASTBOOT },
+  { L"Recovery（A槽）",   L"切 A 槽并写 boot-recovery，重启进恢复模式",  ACTION_RECOVERY  },
+  { L"EDL 9008",        L"平台专用复位进入紧急下载模式（9008）",         ACTION_EDL       },
   { L"槽位与固件信息",   L"查看活动槽、A/B 分区数与构建标记",           ACTION_ONESHOT   },
-  { L"串口诊断",        L"经 CDC 输出 GPIO mux / I2C / 电池诊断",        ACTION_CDC       },
+  { L"串口诊断",        L"经 CDC 输出诊断；串口可输 fastbootd 等命令",  ACTION_CDC       },
   { L"重启设备",        L"热重启，保留当前的槽位设置",                ACTION_REBOOT    },
   { L"关机",           L"断电关机，需长按电源键重新开机",              ACTION_SHUTDOWN  },
 };
@@ -100,6 +110,34 @@ STATIC TB710FU_PANEL_POWER_PROTOCOL *mPanelPower;
 STATIC EFI_SERIAL_IO_PROTOCOL  *mSerial;
 
 STATIC UINTN    mSelected;
+STATIC UINT8    mSerialLine[64];
+STATIC UINTN    mSerialLineLen;
+
+STATIC VOID SerialPrint (IN CHAR8 *Text);
+STATIC VOID DoCdcTest (VOID);
+
+STATIC
+UINT32
+MenuItemHeight (
+  VOID
+  )
+{
+  UINT32  Available;
+  UINT32  Height;
+
+  if (mHeight <= 360) {
+    return 120;
+  }
+  Available = mHeight - 220U - 140U - (UINT32)(MENU_ITEM_COUNT - 1) * LAYOUT_ITEM_GAP;
+  Height    = Available / (UINT32)MENU_ITEM_COUNT;
+  if (Height > LAYOUT_ITEM_H) {
+    Height = LAYOUT_ITEM_H;
+  }
+  if (Height < 100) {
+    Height = 100;
+  }
+  return Height;
+}
 STATIC TB710FU_SLOT_INFO  mSlotInfo;
 STATIC BOOLEAN  mSlotOk;
 
@@ -496,7 +534,7 @@ DrawLeftPanel (
 
   X     = LAYOUT_MARGIN;
   ItemW = LAYOUT_LEFT_W;
-  ItemH = LAYOUT_ITEM_H;
+  ItemH = MenuItemHeight ();
   Gap   = LAYOUT_ITEM_GAP;
 
   for (Index = 0; Index < MENU_ITEM_COUNT; Index++) {
@@ -507,13 +545,13 @@ DrawLeftPanel (
       FillRect (X, Y, ItemW, ItemH, COLOR_ACCENT_D);
       FillRect (X, Y, 12, ItemH, COLOR_ACCENT);
       FrameRect (X, Y, ItemW, ItemH, 3, COLOR_ACCENT);
-      DrawText (mItems[Index].Title, X + 60, Y + 34, COLOR_TEXT, FONT_TITLE);
-      DrawText (mItems[Index].Sub, X + 60, Y + 108, COLOR_TEXT, FONT_BODY);
+      DrawText (mItems[Index].Title, X + 60, Y + 26, COLOR_TEXT, FONT_TITLE);
+      DrawText (mItems[Index].Sub, X + 60, Y + ItemH - 56, COLOR_TEXT, FONT_BODY);
     } else {
       FillRect (X, Y, ItemW, ItemH, COLOR_PANEL);
       FrameRect (X, Y, ItemW, ItemH, 2, COLOR_BORDER);
-      DrawText (mItems[Index].Title, X + 60, Y + 34, COLOR_TEXT, FONT_TITLE);
-      DrawText (mItems[Index].Sub, X + 60, Y + 108, COLOR_DIM, FONT_BODY);
+      DrawText (mItems[Index].Title, X + 60, Y + 26, COLOR_TEXT, FONT_TITLE);
+      DrawText (mItems[Index].Sub, X + 60, Y + ItemH - 56, COLOR_DIM, FONT_BODY);
     }
   }
 }
@@ -806,8 +844,9 @@ HitTest (
   }
 
   for (Index = 0; Index < MENU_ITEM_COUNT; Index++) {
-    UINT32 Top    = 220 + (UINT32)Index * (LAYOUT_ITEM_H + LAYOUT_ITEM_GAP);
-    UINT32 Bottom = Top + LAYOUT_ITEM_H;
+    UINT32 ItemH  = MenuItemHeight ();
+    UINT32 Top    = 220 + (UINT32)Index * (ItemH + LAYOUT_ITEM_GAP);
+    UINT32 Bottom = Top + ItemH;
     if ((Y >= Top) && (Y < Bottom)) {
       return Index;
     }
@@ -850,6 +889,198 @@ ShowSlotInfo (
   切到另一槽并立即重启：本固件是“菜单常驻”的一方，安卓开机后由模块把活动槽切回，
   因此这里只做普通的永久切槽，不做任何一次性状态。
 **/
+/**
+  确保活动槽为 A；失败返回 FALSE。
+**/
+STATIC
+BOOLEAN
+EnsureSlotA (
+  VOID
+  )
+{
+  TB710FU_SLOT_APPLY_RESULT  Result;
+
+  if (!mSlotOk) {
+    DrawToast (L"未找到 A/B 分区表，无法切到 A 槽", COLOR_DANGER);
+    gBS->Stall (2500000);
+    return FALSE;
+  }
+  ZeroMem (&Result, sizeof (Result));
+  if (EFI_ERROR (Tb710fuSlotSetActive (TB710FU_SLOT_A, FALSE, &Result))) {
+    DrawToast (L"切到 A 槽失败，GPT 未被修改", COLOR_DANGER);
+    gBS->Stall (2500000);
+    return FALSE;
+  }
+  return TRUE;
+}
+
+STATIC
+VOID
+BootToFastbootd (
+  VOID
+  )
+{
+  if (!EnsureSlotA ()) {
+    return;
+  }
+  if (EFI_ERROR (Tb710fuBootSlotWriteBcb ("boot-fastboot", NULL))) {
+    DrawToast (L"写入 misc BCB 失败", COLOR_DANGER);
+    gBS->Stall (2500000);
+    return;
+  }
+  DrawToast (L"重启进入 Fastbootd（A 槽）", COLOR_OK);
+  gBS->Stall (1200000);
+  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+}
+
+STATIC
+VOID
+BootToBootloaderFastboot (
+  VOID
+  )
+{
+  if (EFI_ERROR (Tb710fuBootSlotWriteBcb ("bootonce-bootloader", NULL))) {
+    DrawToast (L"写入 misc BCB 失败", COLOR_DANGER);
+    gBS->Stall (2500000);
+    return;
+  }
+  DrawToast (L"重启进入引导器 Fastboot", COLOR_OK);
+  gBS->Stall (1200000);
+  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+}
+
+STATIC
+VOID
+BootToRecoveryA (
+  VOID
+  )
+{
+  if (!EnsureSlotA ()) {
+    return;
+  }
+  if (EFI_ERROR (Tb710fuBootSlotWriteBcb ("boot-recovery", "recovery\n"))) {
+    DrawToast (L"写入 misc BCB 失败", COLOR_DANGER);
+    gBS->Stall (2500000);
+    return;
+  }
+  DrawToast (L"重启进入 Recovery（A 槽）", COLOR_OK);
+  gBS->Stall (1200000);
+  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+}
+
+STATIC
+VOID
+BootToEdl (
+  VOID
+  )
+{
+  QCOM_SCM_PROTOCOL  *Scm;
+  UINT64             Parameters[SCM_MAX_NUM_PARAMETERS];
+  UINT64             Results[SCM_MAX_NUM_RESULTS];
+  EFI_STATUS         Status;
+
+  // APPS_DLOAD_MAGIC：与 LK reset_crashdump() 写 TZ_FORCE_DLOAD 的 magic 一致
+  Parameters[0] = 0x10;
+  Parameters[1] = 0;
+  ZeroMem (Results, sizeof (Results));
+
+  Status = gBS->LocateProtocol (&gQcomScmProtocolGuid, NULL, (VOID **)&Scm);
+  if (EFI_ERROR (Status) || (Scm == NULL) || (Scm->ScmSipSysCall == NULL)) {
+    DrawToast (L"SCM 协议不可用，无法强制进入 EDL", COLOR_DANGER);
+    gBS->Stall (3000000);
+    return;
+  }
+
+  DrawToast (L"正在通过 SCM 强制进入 EDL", COLOR_WARN);
+  gBS->Stall (500000);
+  Status = Scm->ScmSipSysCall (
+                   Scm,
+                   TZ_FORCE_DLOAD_ID,
+                   TZ_FORCE_DLOAD_ID_PARAM_ID,
+                   Parameters,
+                   Results
+                   );
+  if (EFI_ERROR (Status)) {
+    DrawToast (L"TZ_FORCE_DLOAD 调用失败，未进入 EDL", COLOR_DANGER);
+    gBS->Stall (3000000);
+    return;
+  }
+
+  DrawToast (L"EDL 已置位，重启进入 9008", COLOR_OK);
+  gBS->Stall (1200000);
+  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+}
+
+/**
+  串口命令分发。目标动作成功后不返回（内部复位）。
+**/
+STATIC
+VOID
+SerialDispatch (
+  IN CONST CHAR8  *Command
+  )
+{
+  if ((AsciiStrCmp (Command, "help") == 0) || (AsciiStrCmp (Command, "?") == 0)) {
+    SerialPrint ("commands: fastbootd | fastboot | recovery | edl | diag | help\r\n");
+  } else if (AsciiStrCmp (Command, "fastbootd") == 0) {
+    SerialPrint ("switching slot A and writing boot-fastboot...\r\n");
+    BootToFastbootd ();
+  } else if ((AsciiStrCmp (Command, "fastboot") == 0) || (AsciiStrCmp (Command, "bootloader") == 0)) {
+    SerialPrint ("writing bootonce-bootloader...\r\n");
+    BootToBootloaderFastboot ();
+  } else if (AsciiStrCmp (Command, "recovery") == 0) {
+    SerialPrint ("switching slot A and writing boot-recovery...\r\n");
+    BootToRecoveryA ();
+  } else if ((AsciiStrCmp (Command, "edl") == 0) || (AsciiStrCmp (Command, "9008") == 0)) {
+    SerialPrint ("entering EDL...\r\n");
+    BootToEdl ();
+  } else if (AsciiStrCmp (Command, "diag") == 0) {
+    DoCdcTest ();
+  } else if (AsciiStrCmp (Command, "slot") == 0) {
+    SerialPrint ("slot info\r\n");
+    ShowSlotInfo ();
+  } else if (Command[0] != '\0') {
+    SerialPrint ("unknown command; type help\r\n");
+  }
+}
+
+/**
+  每个菜单 tick 调用：非阻塞读 CDC，按行分发。
+**/
+STATIC
+VOID
+SerialPoll (
+  VOID
+  )
+{
+  UINT8       Ch;
+  UINTN       Size;
+
+  if (mSerial == NULL) {
+    return;
+  }
+
+  for (;;) {
+    Size = 1;
+    if (EFI_ERROR (mSerial->Read (mSerial, &Size, &Ch)) || (Size == 0)) {
+      break;
+    }
+    if ((Ch == '\r') || (Ch == '\n')) {
+      if (mSerialLineLen > 0) {
+        mSerialLine[mSerialLineLen] = '\0';
+        SerialDispatch ((CHAR8 *)mSerialLine);
+        mSerialLineLen = 0;
+      }
+    } else if ((Ch == 0x08) || (Ch == 0x7F)) {
+      if (mSerialLineLen > 0) {
+        mSerialLineLen--;
+      }
+    } else if ((Ch >= 0x20) && (Ch < 0x7F) && (mSerialLineLen + 1 < sizeof (mSerialLine))) {
+      mSerialLine[mSerialLineLen++] = Ch;
+    }
+  }
+}
+
 STATIC
 EFI_STATUS
 DoSlotSwitch (
@@ -1107,6 +1338,18 @@ UefiMain (
             Refresh ( 0xFFFFFFFF );
             break;
 
+          case ACTION_FASTBOOTD:
+            BootToFastbootd ();
+            break;
+          case ACTION_FASTBOOT:
+            BootToBootloaderFastboot ();
+            break;
+          case ACTION_RECOVERY:
+            BootToRecoveryA ();
+            break;
+          case ACTION_EDL:
+            BootToEdl ();
+            break;
           case ACTION_PERMANENT:
             UnicodeSPrint (
               Question,
@@ -1186,6 +1429,7 @@ UefiMain (
     }
 
     mLastEdges = Now;
+    SerialPoll ();
     gBS->Stall (10000);   // 10 ms
     ElapsedMs += 10;
 

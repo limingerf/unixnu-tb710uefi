@@ -65,6 +65,19 @@ typedef struct {
   @param[out] UefiSlot  TB710FU_SLOT_A / TB710FU_SLOT_B。
   @retval EFI_NOT_FOUND 两个槽都未找到 MZ / _FVH 签名。
 **/
+/**
+  写 Android BCB 命令到 misc 分区（offset 0 的 bootloader_message）。
+
+  @param[in] Command       如 "boot-fastboot" / "boot-recovery" / "bootonce-bootloader"。
+  @param[in] RecoveryArgs  可空；写入 recovery[768]，如 "recovery\n"。
+**/
+EFI_STATUS
+EFIAPI
+Tb710fuBootSlotWriteBcb (
+  IN CONST CHAR8  *Command,
+  IN CONST CHAR8  *RecoveryArgs OPTIONAL
+  );
+
 EFI_STATUS
 EFIAPI
 Tb710fuSlotDetectUefiSlot (
