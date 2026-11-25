@@ -382,6 +382,23 @@ BlockIo 也不会安装——内存紧张时整块 UFS 盘会直接消失。
 已拆成两次安装：先无条件装 BlockIo，成功后再尝试装 DevicePath；DevicePath
 分配/安装失败只降级为警告，不再影响块设备。
 
+### 5. 灰屏：GOP 的“全 0/全 1”像素探测会误杀合法画面【已修复，待实机确认】
+
+`Tb710fuDisplayDxe.c` 原来在发布 GOP 前读帧缓冲首尾像素，只要两端都是
+`0x00000000` 或 `0xFFFFFFFF` 就判定“未点亮”，直接返回 `EFI_NOT_FOUND`。
+但 ABL 交接给 UEFI 时画面正好全黑或全灰都是合法状态；一旦命中，GOP 永远
+不安装，BDS/菜单没有可画的设备，屏幕就停在背光点亮的灰屏。
+
+已改为只用 `gDS->GetMemorySpaceDescriptor()` 确认 `Display_Reserved` 在 GCD
+中存在，不再按像素值拒绝；同时名称查不到时回退到板级常量
+`TB710FU_DISPLAY_RESERVED_BASE/SIZE (0xD5100000/0x02B00000)`，再做 GCD 校验。
+这样即使 ABL 留下全黑/全灰画面，GOP 也会发布，BDS 可以把菜单画上去。
+
+注意：当前 `tb710fu.dsc` 的 `USE_CUSTOM_DISPLAY_DRIVER = 0`，编进 FD 的是
+本包自建的 `Tb710fuDisplayDxe`，**不包含厂商 `DisplayDxe`（420 KiB）和
+`CPRDxe`（72 KiB）**；如果实机跑的是别的构建（`USE_CUSTOM_DISPLAY_DRIVER=1`），
+灰屏可能来自厂商驱动链路，需要单独对比。
+
 ### 同时修正的菜单/配置/槽位问题
 
 - `Tb710fuMenu.c`：`FillRect()` 补上与 `PutPixel()` 一致的 BGR 交换（原来
@@ -414,14 +431,16 @@ BlockIo 也不会安装——内存紧张时整块 UFS 盘会直接消失。
 ## 验证状态
 
 - 第一轮 C 修改、字体重生成后的第二轮、Display/GPT 补丁后的第三轮，均编译成功。
-- 第三轮补充修复后的构建日志：`/tmp/build_fix5.log`；`FVMAIN` 99% 满，
-  剩余 3072 字节（`FVMAIN_COMPACT` 使用 1,331,520 / 3,145,728）。
+- 第三轮补充修复后的构建日志：`/tmp/build_fix6.log`；`FVMAIN` 99% 满，
+  剩余 3072 字节（`FVMAIN_COMPACT` 使用 1,331,480 / 3,145,728）。
 - 当前产物：`Artifacts/SILICIUM_UEFI.fd`，3,145,728 字节，
-  SHA-256 `667063bfc04cf3f49cbef464ff62f25858feeda9d6d1ecd8ee52c4470f01d5b9`。
+  SHA-256 `0ba4ba13bfe3e234ac0739310140d1056452f8d5a0c4b44c2afe69ccf28771a8`。
 - 上一版（第二轮）SHA-256 为
   `f26ea598b14957255d446a9c9816775f28d2fb7bcfdd95feb62d5421d404a9d8`，
+  上一版（第三轮初版）为
+  `667063bfc04cf3f49cbef464ff62f25858feeda9d6d1ecd8ee52c4470f01d5b9`，
   仅用于区分产物。
-- 所有 UFS/CDC/GPT/BCB/EDL、面板电源、ADC、SPI/触控行为仍未实机验证；
+- 所有 UFS/CDC/GPT/BCB/EDL、面板电源、ADC、SPI/触控、GOP/灰屏行为仍未实机验证；
   不要把“编译通过”当作“功能验证通过”。
 - 旧报告中的 I2C-1（TLMM GPIO56/57 未配置）、CDC-1（`SerialReset` 不重置端点）
   仍是已知限制，未在本次修改中处理。

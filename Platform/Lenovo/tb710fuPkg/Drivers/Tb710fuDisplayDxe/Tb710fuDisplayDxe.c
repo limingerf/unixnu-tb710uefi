@@ -9,9 +9,9 @@
     “往帧缓冲画什么”，并显式校验基线/分辨率/格式。
 
   校验与失败语义：
-    - 找不到 Display_Reserved 区域时返回 EFI_NOT_FOUND，由 BDS 保持无 GOP；
-    - 读回帧缓冲首行像素做“全 0/全 1”探测，若明显未映射则拒绝发布，
-      避免把 GOP 指向一段无效内存导致花屏或异常；
+    - 找不到 Display_Reserved 区域时回退到板级固定地址；
+    - 只用 GCD 确认这块地址存在，不再按首尾像素值判断是否点亮——ABL 交接时
+      可能是全黑或全灰，按像素值拒绝会让 GOP 永不安装、屏幕停在灰屏；
     - 其余情况按固定模式（3200x2000 / 32bpp / BGRX）发布。
 
   SPDX-License-Identifier: BSD-2-Clause-Patent
@@ -32,6 +32,8 @@
 #include <Library/UefiLib.h>
 #include <Protocol/DevicePath.h>
 #include <Protocol/GraphicsOutput.h>
+
+#include "Tb710fuBoard.h"
 
 STATIC FRAME_BUFFER_CONFIGURE      *mFrameBufferConfig = NULL;
 STATIC EFI_GRAPHICS_OUTPUT_PROTOCOL mGop;
@@ -127,7 +129,11 @@ GopBlt (
 }
 
 /**
-  确认帧缓冲确实映射：先查 GCD，再读首像素与末像素，全 0/全 1 视为未点亮。
+  确认 Display_Reserved 在 GCD 中确实存在。
+
+  不能用“首尾像素是否全 0/全 1”判断有没有点亮：ABL 交接给 UEFI 时画面
+  可能正好是全黑或全灰，这两种都是合法内容；按像素值拒绝会让 GOP 永不安装，
+  屏幕就一直停在灰屏。GCD 能查到这段内存即可安全发布 GOP。
 **/
 STATIC
 BOOLEAN
@@ -138,28 +144,13 @@ LooksMapped (
 {
   EFI_STATUS                       Status;
   EFI_GCD_MEMORY_SPACE_DESCRIPTOR  Descriptor;
-  UINT32                           First;
-  UINT32                           Last;
 
-  if (Size < sizeof (UINT32)) {
+  if (Size == 0) {
     return FALSE;
   }
 
-  //
-  // 先确认这段地址在 GCD 中确实存在。直接解引用未映射的
-  // Display_Reserved 会在 UEFI 里触发同步异常，而不是返回 FALSE。
-  //
   Status = gDS->GetMemorySpaceDescriptor (Base, &Descriptor);
   if (EFI_ERROR (Status) || (Descriptor.GcdMemoryType == EfiGcdMemoryTypeNonExistent)) {
-    return FALSE;
-  }
-
-  First = *(volatile UINT32 *)(UINTN)Base;
-  Last  = *(volatile UINT32 *)(UINTN)(Base + Size - sizeof (UINT32));
-
-  // 全 0 与全 1 都无法区分“合法黑屏”与“未映射”，
-  // 但结合 ABL 一定会留下非零背景，这里只在两端都异常时放弃。
-  if (((First == 0) && (Last == 0)) || ((First == 0xFFFFFFFFU) && (Last == 0xFFFFFFFFU))) {
     return FALSE;
   }
 
@@ -212,6 +203,15 @@ InitializeTb710fuDisplay (
   LocateRegionByName ("Display_Reserved", &Region);
   if (Region.Address == 0) {
     LocateRegionByName ("Display Reserved", &Region);
+  }
+
+  //
+  // 内存图名字在不同基线里可能不同；地址本身来自板级常量，
+  // 名称查不到时回退到固定地址，再由 LooksMapped() 做 GCD 校验。
+  //
+  if (Region.Address == 0) {
+    Region.Address = TB710FU_DISPLAY_RESERVED_BASE;
+    Region.Length  = TB710FU_DISPLAY_RESERVED_SIZE;
   }
 
   if (Region.Address == 0) {
