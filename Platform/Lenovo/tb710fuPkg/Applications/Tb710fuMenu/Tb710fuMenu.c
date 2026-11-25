@@ -37,6 +37,7 @@
 #include "Protocol/Tb710fuTouch.h"
 #include "Protocol/Tb710fuPanelPower.h"
 #include "Tb710fuFont.h"
+#include "Tb710fuMenuConfig.h"
 
 //
 // 配色（GOP 为 0x00RRGGBB）
@@ -61,40 +62,21 @@
 #define LAYOUT_RIGHT_X     1860
 #define LAYOUT_RIGHT_W     1250
 
-typedef enum {
-  ACTION_BOOT = 0,
-  ACTION_PERMANENT,
-  ACTION_FASTBOOTD,
-  ACTION_FASTBOOT,
-  ACTION_RECOVERY,
-  ACTION_EDL,
-  ACTION_ONESHOT,
-  ACTION_CDC,
-  ACTION_REBOOT,
-  ACTION_SHUTDOWN,
-  ACTION_MAX
-} MENU_ACTION;
+#define ACTION_BOOT        TB710FU_ACTION_BOOT
+#define ACTION_PERMANENT   TB710FU_ACTION_PERMANENT
+#define ACTION_FASTBOOTD   TB710FU_ACTION_FASTBOOTD
+#define ACTION_FASTBOOT    TB710FU_ACTION_FASTBOOT
+#define ACTION_RECOVERY    TB710FU_ACTION_RECOVERY
+#define ACTION_EDL         TB710FU_ACTION_EDL
+#define ACTION_ONESHOT     TB710FU_ACTION_SLOT_INFO
+#define ACTION_CDC         TB710FU_ACTION_CDC
+#define ACTION_REBOOT      TB710FU_ACTION_REBOOT
+#define ACTION_SHUTDOWN    TB710FU_ACTION_SHUTDOWN
 
-typedef struct {
-  CONST CHAR16  *Title;
-  CONST CHAR16  *Sub;
-  MENU_ACTION   Action;
-} MENU_ITEM;
-
-STATIC CONST MENU_ITEM  mItems[] = {
-  { L"启动系统",        L"继续当前启动链（UniXNU / 已安装系统）",      ACTION_BOOT      },
-  { L"启动安卓",        L"切到安卓槽并重启；安卓开机后自动切回本固件",  ACTION_PERMANENT },
-  { L"Fastbootd（A槽）", L"切 A 槽并写 BCB，重启进用户态 fastbootd",    ACTION_FASTBOOTD },
-  { L"Fastboot（引导器）", L"写 bootonce-bootloader，重启进 ABL fastboot", ACTION_FASTBOOT },
-  { L"Recovery（A槽）",   L"切 A 槽并写 boot-recovery，重启进恢复模式",  ACTION_RECOVERY  },
-  { L"EDL 9008",        L"平台专用复位进入紧急下载模式（9008）",         ACTION_EDL       },
-  { L"槽位与固件信息",   L"查看活动槽、A/B 分区数与构建标记",           ACTION_ONESHOT   },
-  { L"串口诊断",        L"经 CDC 输出诊断；串口可输 fastbootd 等命令",  ACTION_CDC       },
-  { L"重启设备",        L"热重启，保留当前的槽位设置",                ACTION_REBOOT    },
-  { L"关机",           L"断电关机，需长按电源键重新开机",              ACTION_SHUTDOWN  },
-};
-
-#define MENU_ITEM_COUNT  (sizeof (mItems) / sizeof (mItems[0]))
+STATIC TB710FU_MENU_ITEM    mDefaultItems[10];
+STATIC TB710FU_MENU_CONFIG  mMenuConfig;
+STATIC TB710FU_MENU_ITEM    *mItems;
+STATIC UINTN                mItemCount;
 
 STATIC EFI_GRAPHICS_OUTPUT_PROTOCOL  *mGop;
 STATIC UINT32                        *mFb;
@@ -128,8 +110,8 @@ MenuItemHeight (
   if (mHeight <= 360) {
     return 120;
   }
-  Available = mHeight - 220U - 140U - (UINT32)(MENU_ITEM_COUNT - 1) * LAYOUT_ITEM_GAP;
-  Height    = Available / (UINT32)MENU_ITEM_COUNT;
+  Available = mHeight - 220U - 140U - (UINT32)(mItemCount - 1) * LAYOUT_ITEM_GAP;
+  Height    = Available / (UINT32)mItemCount;
   if (Height > LAYOUT_ITEM_H) {
     Height = LAYOUT_ITEM_H;
   }
@@ -537,7 +519,7 @@ DrawLeftPanel (
   ItemH = MenuItemHeight ();
   Gap   = LAYOUT_ITEM_GAP;
 
-  for (Index = 0; Index < MENU_ITEM_COUNT; Index++) {
+  for (Index = 0; Index < mItemCount; Index++) {
     BOOLEAN Hot = (Index == Selected);
     Y = 220 + (UINT32)Index * (ItemH + Gap);
 
@@ -840,10 +822,10 @@ HitTest (
   UINTN Index;
 
   if ((X < LAYOUT_MARGIN) || (X > LAYOUT_MARGIN + LAYOUT_LEFT_W)) {
-    return MENU_ITEM_COUNT;
+    return mItemCount;
   }
 
-  for (Index = 0; Index < MENU_ITEM_COUNT; Index++) {
+  for (Index = 0; Index < mItemCount; Index++) {
     UINT32 ItemH  = MenuItemHeight ();
     UINT32 Top    = 220 + (UINT32)Index * (ItemH + LAYOUT_ITEM_GAP);
     UINT32 Bottom = Top + ItemH;
@@ -852,7 +834,7 @@ HitTest (
     }
   }
 
-  return MENU_ITEM_COUNT;
+  return mItemCount;
 }
 
 //
@@ -1001,7 +983,19 @@ BootToEdl (
                    Results
                    );
   if (EFI_ERROR (Status)) {
-    DrawToast (L"TZ_FORCE_DLOAD 调用失败，未进入 EDL", COLOR_DANGER);
+    STATIC CONST CHAR16  EdlString[] = L"EDL";
+
+    // 与 TWRP reboot edl / ABL RebootDevice(EMERGENCY_DLOAD) 一致：
+    // 交给 QCOM ResetRuntimeDxe 解释平台专用复位数据。
+    DrawToast (L"SCM 失败，尝试平台专用复位 EDL", COLOR_WARN);
+    gBS->Stall (1000000);
+    gRT->ResetSystem (
+          EfiResetPlatformSpecific,
+          EFI_SUCCESS,
+          StrSize (EdlString),
+          (VOID *)EdlString
+          );
+    DrawToast (L"平台复位未接受 EDL，留在菜单", COLOR_DANGER);
     gBS->Stall (3000000);
     return;
   }
@@ -1270,7 +1264,7 @@ UefiMain (
   UINT32      TapY;
   EDGES       Now;
   BOOLEAN     PendingConfirm;
-  MENU_ACTION PendingAction;
+  TB710FU_MENU_ACTION PendingAction;
   BOOLEAN     YesSelected;
   CHAR16      Question[128];
 
@@ -1289,10 +1283,41 @@ UefiMain (
   mSlotOk = !EFI_ERROR (Tb710fuSlotQuery (&mSlotInfo, NULL, NULL, NULL));
   mSelected = 0;
 
-  TimeoutMs = (UINT32)PcdGet16 (PcdMenuTimeoutSeconds) * 1000U;
-  ElapsedMs = 0;
+  {
+    TB710FU_KEY_STATE    BootKeys;
+    BOOLEAN              ForceMenu;
 
-  Refresh (PcdGet16 (PcdMenuTimeoutSeconds));
+    ZeroMem (&mMenuConfig, sizeof (mMenuConfig));
+    if (!EFI_ERROR (Tb710fuMenuLoadConfig (&mMenuConfig)) && (mMenuConfig.Count > 0)) {
+      mItems     = mMenuConfig.Items;
+      mItemCount = mMenuConfig.Count;
+    } else {
+      Tb710fuMenuDefaultItems (mDefaultItems, &mItemCount);
+      mItems = mDefaultItems;
+      ZeroMem (&mMenuConfig, sizeof (mMenuConfig));
+    }
+
+    ForceMenu = FALSE;
+    ZeroMem (&BootKeys, sizeof (BootKeys));
+    if ((mKeys != NULL) && !EFI_ERROR (mKeys->Poll (mKeys, &BootKeys))) {
+      ForceMenu = BootKeys.VolumeUp || BootKeys.VolumeDown;
+    }
+
+    // 默认不显示菜单：仅按住音量键，或配置明确给出非 0 timeout 时才进入界面
+    if (!ForceMenu) {
+      if (!mMenuConfig.Found || !mMenuConfig.HasTimeout || (mMenuConfig.Timeout == 0)) {
+        return EFI_SUCCESS;
+      }
+    }
+
+    if (mMenuConfig.HasTimeout) {
+      TimeoutMs = (mMenuConfig.Timeout > 0) ? (UINT32)mMenuConfig.Timeout * 1000U : 0;
+    } else {
+      TimeoutMs = (UINT32)PcdGet16 (PcdMenuTimeoutSeconds) * 1000U;
+    }
+    ElapsedMs = 0;
+    Refresh ((TimeoutMs == 0) ? 0xFFFFFFFF : TimeoutMs / 1000);
+  }
 
   PendingConfirm = FALSE;
   PendingAction  = ACTION_BOOT;
@@ -1303,19 +1328,19 @@ UefiMain (
 
     if (!PendingConfirm) {
       if (RisingEdge (Now.VolumeDown, mLastEdges.VolumeDown)) {
-        mSelected = (mSelected + 1) % MENU_ITEM_COUNT;
+        mSelected = (mSelected + 1) % mItemCount;
         ElapsedMs = 0;
         Refresh (TimeoutMs / 1000 - ElapsedMs / 1000);
       }
       if (RisingEdge (Now.VolumeUp, mLastEdges.VolumeUp)) {
-        mSelected = (mSelected == 0) ? MENU_ITEM_COUNT - 1 : mSelected - 1;
+        mSelected = (mSelected == 0) ? mItemCount - 1 : mSelected - 1;
         ElapsedMs = 0;
         Refresh (TimeoutMs / 1000 - ElapsedMs / 1000);
       }
 
       if (TouchTap) {
         Index = HitTest (TapX, TapY);
-        if (Index < MENU_ITEM_COUNT) {
+        if (Index < mItemCount) {
           mSelected = Index;
           ElapsedMs = 0;
           Refresh (TimeoutMs / 1000 - ElapsedMs / 1000);

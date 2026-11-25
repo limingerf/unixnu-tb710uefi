@@ -145,6 +145,10 @@ fastboot --set-active=b
 - 本仓库新增代码：BSD-2-Clause-Patent（与 EDK2 一致）
 - 引用的 Mu-Silicium / EDK2 组件遵循其原始许可
 
+## 菜单
+
+UEFI 只提供菜单能力：默认不显示，按住音量键或配置 `[boot] timeout != 0` 才出现；菜单项从 `\EFI\UniXNU\unixnu.toml` 读取。见 `docs/MENU_CONFIG.md`。
+
 ## 启动目标
 
 菜单与 CDC 串口均可进入 A 槽 fastbootd、引导器 fastboot、A 槽 recovery、EDL 9008；机制与待验证项见 `docs/BOOT_TARGETS.md`。

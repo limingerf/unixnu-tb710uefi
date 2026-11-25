@@ -63,3 +63,19 @@ slot            槽位信息
 2. `boot-fastboot` + `recovery_a` 是否能进入 fastbootd；`boot-recovery` 是否能进入 recovery。
 3. SM8650 TZ 是否接受 deprecated `TZ_FORCE_DLOAD`；失败时菜单会保留。
 4. 10 项菜单在 2000 px 高度下的行高与触摸命中（已按屏幕高度动态压缩到约 147 px）。
+
+## EDL 的 TWRP 参照
+
+TWRP 的 `TWFunc::Reboot(rb_edl)` 走的是：
+
+1. 若存在 `/sbin/rebootedl.sh` 先执行；
+2. 否则 `property_set("sys.powerctl", "reboot,edl")`；
+3. 无 property 接口时 `__reboot(..., "edl")`。
+
+在 UEFI 里没有内核的 `sys.powerctl` 路径，对应语义是 QCOM 平台专用复位
+`EfiResetPlatformSpecific` + 字符串 `"EDL"`（ABL 的 `RebootDevice(EMERGENCY_DLOAD)` 正是这样）。
+但本固件当前链接的是通用 `ArmPsciResetSystemLib`，它会忽略复位数据直接冷复位，
+所以这一个回退只有在换用 QCOM `ResetRuntimeDxe` 后才会真正生效。
+
+当前实现先走 SCM `TZ_FORCE_DLOAD`；SCM 失败才尝试平台专用复位。若两条路都不可用，
+设备会普通重启而不是进入 9008，界面无法在重启后报告结果。
