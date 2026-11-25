@@ -12,7 +12,7 @@
     - 电量百分比：由电压按锂电放电曲线粗映射，标为估算。
 
   未标定部分（docs/硬件事实.md 的 [TBD]）：
-    - 充电器块所属 SID 与外设基址默认 SID 2 / 0x1000，可用 PCD 覆盖；
+    - 充电器块所属 SID 与外设基址默认 SID 7（PM8550B）/ 0x1000，可用 PCD 覆盖；
     - 若实机读回不合理，界面显示“电池不可用”，不会显示假电量。
 
   SPDX-License-Identifier: BSD-2-Clause-Patent
