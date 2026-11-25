@@ -1,5 +1,5 @@
 ##
-# TB710FU A/B 槽位读写库（GPT 属性 + CRC 重算 + 一次性切槽记录）
+# TB710FU A/B 槽位读写库（GPT 属性 + CRC 重算 + BCB）
 #
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 ##
@@ -32,8 +32,6 @@
 [Protocols]
   gEfiBlockIoProtocolGuid
   gEfiDiskIoProtocolGuid
-  gEfiSimpleFileSystemProtocolGuid
 
 [Guids]
   gEfiPartTypeUnusedGuid
-  gTb710fuOneShotSlotVariableGuid

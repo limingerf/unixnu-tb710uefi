@@ -856,17 +856,38 @@ InitializeTb710fuUfs (
     DevicePath[sizeof (UFS_DEVICE_PATH) + 3] = 0x00;
   }
 
-  Status = gBS->InstallMultipleProtocolInterfaces (
+  //
+  // BlockIo 必须无条件安装：DevicePath 只是辅助信息，不能因为它分配失败
+  // 就让整块盘消失。InstallMultipleProtocolInterfaces 不允许 NULL Guid，
+  // 所以这里拆成两次安装。
+  //
+  Status = gBS->InstallProtocolInterface (
                   &mUfs->Handle,
-                  (DevicePath != NULL) ? &gEfiDevicePathProtocolGuid : NULL,
-                  DevicePath,
                   &gEfiBlockIoProtocolGuid,
-                  &mUfs->BlockIo,
-                  NULL
+                  EFI_NATIVE_INTERFACE,
+                  &mUfs->BlockIo
                   );
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "Tb710fuUfs: 安装 BlockIo 失败 (%r)\n", Status));
+    if (DevicePath != NULL) {
+      FreePool (DevicePath);
+    }
+    FreePool (mUfs);
+    mUfs = NULL;
     return Status;
+  }
+
+  if (DevicePath != NULL) {
+    Status = gBS->InstallProtocolInterface (
+                    &mUfs->Handle,
+                    &gEfiDevicePathProtocolGuid,
+                    EFI_NATIVE_INTERFACE,
+                    DevicePath
+                    );
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_WARN, "Tb710fuUfs: DevicePath 安装失败 (%r)，BlockIo 仍可用\n", Status));
+      FreePool (DevicePath);
+    }
   }
 
   DEBUG ((DEBUG_INFO, "Tb710fuUfs: 块大小 %u 字节，容量 %lu MB，写%s\n",

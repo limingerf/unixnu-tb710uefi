@@ -201,11 +201,11 @@ InitializeTb710fuPanelPower (
   ZeroMem (&mInfo, sizeof (mInfo));
 
   Status = Tb710fuI2cInitialize (Base, 400000U);
-  if (!EFI_ERROR (Status)) {
-    mI2cOk = TRUE;
+  if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_WARN, "Tb710fuPanelPower: I2C6 初始化失败 (%r)，偏压/背光不可用\n", Status));
     return EFI_SUCCESS;   // 不阻断启动
   }
+  mI2cOk = TRUE;
 
   // 背光：SY7758 设备 ID
   Addr   = PcdGet8 (PcdPanelBacklightI2cAddr);

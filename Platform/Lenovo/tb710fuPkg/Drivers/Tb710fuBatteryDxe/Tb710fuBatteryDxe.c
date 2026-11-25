@@ -47,8 +47,7 @@
 #define ADC5_CONV_REQ            0xE5U
 #define ADC5_CONV_REQ_BIT        BIT0
 #define ADC5_DATA0               0x5CU
-#define ADC5_EOC_CLR             0x4AU
-#define ADC5_PERPH_CH            0x50U
+#define ADC5_EOC_CLR             0x4BU
 #define ADC5_VBAT_CHGR           0x94U
 #define ADC5_VBAT_QBG            0x8FU
 #define ADC5_VPH_PWR             0x8EU
@@ -216,10 +215,6 @@ Adc5ReadChannel (
 
   Value  = 0x01;
   Tb710fuPmicWrite8 (Sid, (UINT16)(Base + ADC5_EOC_CLR), Value);
-  Value  = 0x00;
-  Tb710fuPmicWrite8 (Sid, (UINT16)(Base + ADC5_PERPH_CH), Value);
-  Value  = ADC5_CONV_REQ_BIT;
-  Tb710fuPmicWrite8 (Sid, (UINT16)(Base + ADC5_CONV_REQ), Value);
   return EFI_SUCCESS;
 }
 

@@ -11,6 +11,7 @@
 #include <Library/MemoryAllocationLib.h>
 #include <Library/PrintLib.h>
 #include <Library/UefiBootServicesTableLib.h>
+#include <Protocol/BlockIo.h>
 #include <Protocol/SimpleFileSystem.h>
 #include <Guid/FileInfo.h>
 
@@ -296,12 +297,15 @@ Tb710fuMenuLoadConfig (
   UINTN                         HandleCount;
   UINTN                         Index;
   EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs;
+  EFI_BLOCK_IO_PROTOCOL         *BlockIo;
   EFI_FILE_PROTOCOL             *Root;
   EFI_FILE_PROTOCOL             *File;
   EFI_FILE_INFO                 *Info;
   UINTN                         InfoSize;
   CHAR8                         *Buffer;
+  CHAR8                         *TextStart;
   UINTN                         Size;
+  UINTN                         DeclaredSize;
   CHAR8                         *Line;
   CHAR8                         *Next;
   CHAR8                         *Eq;
@@ -336,6 +340,18 @@ Tb710fuMenuLoadConfig (
     if (EFI_ERROR (Status)) {
       continue;
     }
+
+    //
+    // 只从内置盘读取配置：U 盘上的同名文件可能覆盖预期配置（无签名校验）。
+    //
+    if (!EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&BlockIo)) &&
+        (BlockIo->Media != NULL))
+    {
+      if (BlockIo->Media->RemovableMedia || !BlockIo->Media->MediaPresent) {
+        continue;
+      }
+    }
+
     Status = Fs->OpenVolume (Fs, &Root);
     if (EFI_ERROR (Status)) {
       continue;
@@ -361,7 +377,8 @@ Tb710fuMenuLoadConfig (
       continue;
     }
 
-    Size = (UINTN)Info->FileSize;
+    Size         = (UINTN)Info->FileSize;
+    DeclaredSize = Size;
     {
       UINTN  Total;
       UINTN  Chunk;
@@ -380,7 +397,8 @@ Tb710fuMenuLoadConfig (
     FreePool (Info);
     File->Close (File);
     Root->Close (Root);
-    if (EFI_ERROR (Status)) {
+    if (EFI_ERROR (Status) || (Size != DeclaredSize)) {
+      // 短读说明文件在读取过程中被截断，不能拿半截配置继续解析。
       continue;
     }
     Buffer[Size] = '\0';
@@ -398,7 +416,16 @@ Tb710fuMenuLoadConfig (
   Entry.Enabled = TRUE;
   InBoot        = FALSE;
 
-  for (Line = Buffer; Line != NULL; ) {
+  TextStart = Buffer;
+  if ((Size >= 3) &&
+      (Buffer[0] == (CHAR8)0xEF) &&
+      (Buffer[1] == (CHAR8)0xBB) &&
+      (Buffer[2] == (CHAR8)0xBF))
+  {
+    TextStart = Buffer + 3;   // Windows 记事本保存的 UTF-8 BOM
+  }
+
+  for (Line = TextStart; Line != NULL; ) {
     Next = Line;
     while ((*Next != '\0') && (*Next != '\n')) {
       Next++;

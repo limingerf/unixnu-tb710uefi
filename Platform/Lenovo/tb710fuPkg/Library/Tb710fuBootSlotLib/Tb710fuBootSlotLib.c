@@ -6,19 +6,15 @@
 
 #include <Uefi.h>
 
-#include <Guid/GlobalVariable.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
-#include <Library/DevicePathLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/PrintLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiLib.h>
-#include <Library/UefiRuntimeServicesTableLib.h>
 #include <Protocol/BlockIo.h>
 #include <Protocol/DiskIo.h>
-#include <Protocol/SimpleFileSystem.h>
 #include <Uefi/UefiGpt.h>
 
 #include "Library/Tb710fuBootSlotLib.h"
@@ -29,13 +25,6 @@
 //
 #define MAX_GPT_ENTRIES        1024U
 #define MAX_GPT_ENTRY_SIZE     512U
-
-//
-// 一次性切槽记录文件
-//
-#define ONESHOT_FILE           L"\\tb710fu_oneshot.txt"
-#define ONESHOT_MAGIC          "TBSLOT1"
-#define ONESHOT_RESTORE_MAGIC  "TBSLOT2"
 
 STATIC CONST CHAR8 *mAbPrefixes[] = {
   TB710FU_AB_PREFIX_BOOT,
@@ -334,6 +323,27 @@ IsEntriesCrcValid (
 }
 
 /**
+  判断一块磁盘是否适合承载系统槽位。
+
+  只接受内置、已就绪的整盘：U 盘上的同名 A/B 分区或 misc 不能接管
+  GPT 切换与 BCB 写入。
+**/
+STATIC
+BOOLEAN
+IsUsableDisk (
+  IN EFI_BLOCK_IO_PROTOCOL  *BlockIo
+  )
+{
+  if ((BlockIo->Media == NULL) || BlockIo->Media->LogicalPartition) {
+    return FALSE;
+  }
+  if (BlockIo->Media->RemovableMedia || !BlockIo->Media->MediaPresent) {
+    return FALSE;
+  }
+  return TRUE;
+}
+
+/**
   在给定磁盘上统计 A/B 分区并判断活动槽。
 **/
 STATIC
@@ -354,6 +364,10 @@ InspectDisk (
   UINTN                       CountB;
   UINTN                       ActiveA;
   UINTN                       ActiveB;
+
+  if (!IsUsableDisk (BlockIo)) {
+    return EFI_NOT_FOUND;
+  }
 
   Status = ReadGptHeader (DiskIo, BlockIo, 1, &Header);
   if (EFI_ERROR (Status)) {
@@ -457,7 +471,7 @@ Tb710fuSlotDetectUefiSlot (
     if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&BlockIo))) {
       continue;
     }
-    if ((BlockIo->Media == NULL) || BlockIo->Media->LogicalPartition) {
+    if (!IsUsableDisk (BlockIo)) {
       continue;
     }
     if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiDiskIoProtocolGuid, (VOID **)&DiskIo))) {
@@ -466,7 +480,14 @@ Tb710fuSlotDetectUefiSlot (
     if (EFI_ERROR (ReadGptHeader (DiskIo, BlockIo, 1, &Header))) {
       continue;
     }
+    if (!IsGptHeaderCrcValid (&Header)) {
+      continue;
+    }
     if (EFI_ERROR (ReadEntries (DiskIo, BlockIo, &Header, &Entries, &EntriesSize))) {
+      continue;
+    }
+    if (!IsEntriesCrcValid (&Header, Entries, EntriesSize)) {
+      FreePool (Entries);
       continue;
     }
 
@@ -547,7 +568,7 @@ Tb710fuBootSlotWriteBcb (
     if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&BlockIo))) {
       continue;
     }
-    if ((BlockIo->Media == NULL) || BlockIo->Media->LogicalPartition) {
+    if (!IsUsableDisk (BlockIo)) {
       continue;
     }
     if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiDiskIoProtocolGuid, (VOID **)&DiskIo))) {
@@ -654,7 +675,7 @@ Tb710fuSlotQuery (
       continue;
     }
 
-    if ((BlockIo->Media == NULL) || BlockIo->Media->LogicalPartition) {
+    if (!IsUsableDisk (BlockIo)) {
       continue;
     }
 
@@ -948,432 +969,4 @@ Tb710fuSlotSetActive (
 
   FreePool (Entries);
   return Status;
-}
-
-//
-// ------------------------- 一次性切槽记录 -------------------------
-//
-
-
-//
-// 一次性切槽记录还需要在复位后存活：本平台的 NV 变量为内存模拟，
-// 因此把同一份记录另存到任意可写 FAT 卷根目录下的 tb710fu_oneshot.txt。
-// 该文件只由本固件读写，不进入任何 Android 分区。
-//
-
-/**
-  从 ASCII 文本里解析一个十进制数字，跳过前导空格。
-  与 AsciiStrDecimalToUintn 不同，这里不做 ASSERT，解析失败返回 FALSE。
-**/
-STATIC
-BOOLEAN
-ParseNumber (
-  IN  CONST CHAR8 **Cursor,
-  OUT UINTN       *Value
-  )
-{
-  CONST CHAR8 *Text;
-  UINTN       Result;
-
-  Text = *Cursor;
-  while ((*Text == ' ') || (*Text == '\t')) {
-    Text++;
-  }
-
-  if ((*Text < '0') || (*Text > '9')) {
-    return FALSE;
-  }
-
-  Result = 0;
-  while ((*Text >= '0') && (*Text <= '9') && (Result < 100)) {
-    Result = Result * 10 + (UINTN)(*Text - '0');
-    Text++;
-  }
-
-  *Cursor = Text;
-  *Value  = Result;
-  return TRUE;
-}
-
-STATIC
-EFI_STATUS
-OneShotWriteText (
-  IN CONST CHAR8 *Text
-  )
-{
-  EFI_STATUS                      Status;
-  EFI_HANDLE                      *Handles;
-  UINTN                           HandleCount;
-  UINTN                           Index;
-  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs;
-  EFI_FILE_PROTOCOL               *Root;
-  EFI_FILE_PROTOCOL               *File;
-  UINTN                           Size;
-
-  Status = gBS->LocateHandleBuffer (
-                  ByProtocol,
-                  &gEfiSimpleFileSystemProtocolGuid,
-                  NULL,
-                  &HandleCount,
-                  &Handles
-                  );
-  if (EFI_ERROR (Status)) {
-    return Status;
-  }
-
-  Size = AsciiStrLen (Text);
-
-  for (Index = 0; Index < HandleCount; Index++) {
-    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs))) {
-      continue;
-    }
-    if (EFI_ERROR (Fs->OpenVolume (Fs, &Root))) {
-      continue;
-    }
-
-    Status = Root->Open (
-                     Root,
-                     &File,
-                     ONESHOT_FILE,
-                     EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
-                     0
-                     );
-    if (EFI_ERROR (Status)) {
-      Root->Close (Root);
-      continue;
-    }
-
-    Status = File->Write (File, &Size, (VOID *)Text);
-    if (!EFI_ERROR (Status)) {
-      Status = File->Flush (File);
-    }
-    File->Close (File);
-    Root->Close (Root);
-    FreePool (Handles);
-    return Status;
-  }
-
-  FreePool (Handles);
-  return EFI_NOT_FOUND;
-}
-
-STATIC
-EFI_STATUS
-OneShotReadText (
-  OUT CHAR8 *Buffer,
-  IN  UINTN  Size
-  )
-{
-  EFI_STATUS                      Status;
-  EFI_HANDLE                      *Handles;
-  UINTN                           HandleCount;
-  UINTN                           Index;
-  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs;
-  EFI_FILE_PROTOCOL               *Root;
-  EFI_FILE_PROTOCOL               *File;
-  UINTN                           ReadSize;
-
-  Status = gBS->LocateHandleBuffer (
-                  ByProtocol,
-                  &gEfiSimpleFileSystemProtocolGuid,
-                  NULL,
-                  &HandleCount,
-                  &Handles
-                  );
-  if (EFI_ERROR (Status)) {
-    return Status;
-  }
-
-  for (Index = 0; Index < HandleCount; Index++) {
-    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs))) {
-      continue;
-    }
-    if (EFI_ERROR (Fs->OpenVolume (Fs, &Root))) {
-      continue;
-    }
-    if (EFI_ERROR (Root->Open (Root, &File, ONESHOT_FILE, EFI_FILE_MODE_READ, 0))) {
-      Root->Close (Root);
-      continue;
-    }
-
-    ZeroMem (Buffer, Size);
-    ReadSize = Size - 1;
-    Status   = File->Read (File, &ReadSize, Buffer);
-    File->Close (File);
-    Root->Close (Root);
-    FreePool (Handles);
-
-    if (EFI_ERROR (Status) || (ReadSize == 0)) {
-      return EFI_NOT_FOUND;
-    }
-    Buffer[ReadSize] = '\0';
-    return EFI_SUCCESS;
-  }
-
-  FreePool (Handles);
-  return EFI_NOT_FOUND;
-}
-
-STATIC
-EFI_STATUS
-OneShotSaveToFile (
-  IN UINT8 TargetSlot,
-  IN UINT8 PreviousSlot
-  )
-{
-  CHAR8 Buffer[32];
-
-  AsciiSPrint (Buffer, sizeof (Buffer), "%a %u %u", ONESHOT_MAGIC, TargetSlot, PreviousSlot);
-  return OneShotWriteText (Buffer);
-}
-
-/**
-  记录“已经把临时切槽写进 GPT，下次启动需还原”的状态。
-**/
-STATIC
-EFI_STATUS
-OneShotSaveRestoreToFile (
-  IN UINT8 RestoreSlot
-  )
-{
-  CHAR8 Buffer[32];
-
-  AsciiSPrint (Buffer, sizeof (Buffer), "%a %u 0", ONESHOT_RESTORE_MAGIC, RestoreSlot);
-  return OneShotWriteText (Buffer);
-}
-
-STATIC
-EFI_STATUS
-OneShotLoadFromFile (
-  OUT UINT8 *TargetSlot,
-  OUT UINT8 *PreviousSlot
-  )
-{
-  CHAR8        Buffer[32];
-  CHAR8        Magic[8];
-  CONST CHAR8  *Cursor;
-  UINTN        Target;
-  UINTN        Previous;
-  EFI_STATUS   Status;
-
-  Status = OneShotReadText (Buffer, sizeof (Buffer));
-  if (EFI_ERROR (Status)) {
-    return Status;
-  }
-
-  if (AsciiStrLen (Buffer) < 8) {
-    return EFI_NOT_FOUND;
-  }
-
-  CopyMem (Magic, Buffer, 7);
-  Magic[7] = '\0';
-  if ((AsciiStrCmp (Magic, ONESHOT_MAGIC) != 0) &&
-      (AsciiStrCmp (Magic, ONESHOT_RESTORE_MAGIC) != 0))
-  {
-    return EFI_NOT_FOUND;
-  }
-
-  Cursor = Buffer + 8;
-  if (!ParseNumber (&Cursor, &Target)) {
-    return EFI_NOT_FOUND;
-  }
-  if (!ParseNumber (&Cursor, &Previous)) {
-    return EFI_NOT_FOUND;
-  }
-
-  if ((AsciiStrCmp (Magic, ONESHOT_RESTORE_MAGIC) == 0) && (Previous == 0)) {
-    // TBSLOT2 <还原目标> 0：target 字段是“下次要还原到的槽”，previous 记为另一槽
-    *TargetSlot   = (UINT8)((Target == TB710FU_SLOT_A) ? TB710FU_SLOT_B : TB710FU_SLOT_A);
-    *PreviousSlot = (UINT8)Target;
-    return EFI_SUCCESS;
-  }
-
-  if ((Target != TB710FU_SLOT_A) && (Target != TB710FU_SLOT_B)) {
-    return EFI_NOT_FOUND;
-  }
-
-  *TargetSlot   = (UINT8)Target;
-  *PreviousSlot = (UINT8)Previous;
-  return EFI_SUCCESS;
-}
-
-EFI_STATUS
-EFIAPI
-Tb710fuSlotSaveOneShot (
-  IN UINT8 TargetSlot,
-  IN UINT8 PreviousSlot
-  )
-{
-  UINT8 Payload[2];
-
-  if ((TargetSlot > TB710FU_SLOT_B) || (PreviousSlot > TB710FU_SLOT_B)) {
-    return EFI_INVALID_PARAMETER;
-  }
-
-  Payload[0] = TargetSlot;
-  Payload[1] = PreviousSlot;
-
-  OneShotSaveToFile (TargetSlot, PreviousSlot);
-
-  return gRT->SetVariable (
-                TB710FU_UEFI_VARIABLE_NAME,
-                &gTb710fuOneShotSlotVariableGuid,
-                EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_RUNTIME_ACCESS,
-                sizeof (Payload),
-                Payload
-                );
-}
-
-EFI_STATUS
-EFIAPI
-Tb710fuSlotLoadOneShot (
-  OUT UINT8 *TargetSlot,
-  OUT UINT8 *PreviousSlot
-  )
-{
-  EFI_STATUS  Status;
-  UINT8       Payload[2];
-  UINTN       Size;
-
-  if ((TargetSlot == NULL) || (PreviousSlot == NULL)) {
-    return EFI_INVALID_PARAMETER;
-  }
-
-  Size   = sizeof (Payload);
-  Status = gRT->GetVariable (
-                  TB710FU_UEFI_VARIABLE_NAME,
-                  &gTb710fuOneShotSlotVariableGuid,
-                  NULL,
-                  &Size,
-                  Payload
-                  );
-  if (EFI_ERROR (Status) || (Size != 2)) {
-    return OneShotLoadFromFile (TargetSlot, PreviousSlot);
-  }
-
-  if ((Payload[0] != TB710FU_SLOT_A) && (Payload[0] != TB710FU_SLOT_B)) {
-    return EFI_NOT_FOUND;
-  }
-
-  *TargetSlot   = Payload[0];
-  *PreviousSlot = Payload[1];
-  return EFI_SUCCESS;
-}
-
-/**
-  在启动早期消费一次性切槽记录（两阶段状态机）。
-
-  文件里的状态：
-    TBSLOT1 <目标> <原槽>   —— 已登记，尚未写进 GPT
-    TBSLOT2 <原槽> 0        —— 已写进 GPT，等下一次启动还原
-
-  本函数在 DXE 早期调用：
-    - 见 TBSLOT1：把 GPT 活动槽改成目标槽，接着改写为 TBSLOT2；
-    - 见 TBSLOT2：把 GPT 活动槽还原，删掉记录。
-  这样“临时切槽”正好生效一次，且不需要依赖掉电即失的模拟 NV 变量。
-**/
-EFI_STATUS
-EFIAPI
-Tb710fuSlotOneShotConsume (
-  VOID
-  )
-{
-  CHAR8        Buffer[32];
-  CONST CHAR8  *Cursor;
-  CHAR8        Magic[8];
-  UINTN        First;
-  UINTN        Second;
-  EFI_STATUS   Status;
-
-  Status = OneShotReadText (Buffer, sizeof (Buffer));
-  if (EFI_ERROR (Status)) {
-    return EFI_NOT_FOUND;
-  }
-
-  if (AsciiStrLen (Buffer) < 8) {
-    return EFI_NOT_FOUND;
-  }
-
-  CopyMem (Magic, Buffer, 7);
-  Magic[7] = '\0';
-
-  Cursor = Buffer + 8;
-  if (!ParseNumber (&Cursor, &First) || !ParseNumber (&Cursor, &Second)) {
-    return EFI_NOT_FOUND;
-  }
-
-  if (AsciiStrCmp (Magic, ONESHOT_MAGIC) == 0) {
-    if (First > TB710FU_SLOT_B) {
-      return EFI_INVALID_PARAMETER;
-    }
-
-    Status = Tb710fuSlotSetActive ((UINT8)First, FALSE, NULL);
-    if (EFI_ERROR (Status)) {
-      DEBUG ((DEBUG_ERROR, "Tb710fuSlot: 临时切槽写入失败 (%r)，保留原槽\n", Status));
-      return Status;
-    }
-
-    OneShotSaveRestoreToFile ((UINT8)Second);
-    DEBUG ((DEBUG_INFO, "Tb710fuSlot: 临时切到槽 %u，下次启动还原到槽 %u\n", First, Second));
-    return EFI_SUCCESS;
-  }
-
-  if (AsciiStrCmp (Magic, ONESHOT_RESTORE_MAGIC) == 0) {
-    if (First > TB710FU_SLOT_B) {
-      return EFI_INVALID_PARAMETER;
-    }
-
-    Status = Tb710fuSlotSetActive ((UINT8)First, FALSE, NULL);
-    Tb710fuSlotClearOneShot ();
-    DEBUG ((DEBUG_INFO, "Tb710fuSlot: 已还原活动槽到 %u\n", First));
-    return Status;
-  }
-
-  return EFI_NOT_FOUND;
-}
-
-EFI_STATUS
-EFIAPI
-Tb710fuSlotClearOneShot (
-  VOID
-  )
-{
-  EFI_HANDLE                      *Handles;
-  UINTN                           HandleCount;
-  UINTN                           Index;
-  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs;
-  EFI_FILE_PROTOCOL               *Root;
-  EFI_FILE_PROTOCOL               *File;
-  EFI_STATUS                      Status;
-
-  Status = gBS->LocateHandleBuffer (
-                  ByProtocol,
-                  &gEfiSimpleFileSystemProtocolGuid,
-                  NULL,
-                  &HandleCount,
-                  &Handles
-                  );
-  if (!EFI_ERROR (Status)) {
-    for (Index = 0; Index < HandleCount; Index++) {
-      if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs))) {
-        continue;
-      }
-      if (EFI_ERROR (Fs->OpenVolume (Fs, &Root))) {
-        continue;
-      }
-      if (!EFI_ERROR (Root->Open (Root, &File, ONESHOT_FILE, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0))) {
-        File->Delete (File);
-      }
-      Root->Close (Root);
-    }
-    FreePool (Handles);
-  }
-
-  return gRT->SetVariable (
-                TB710FU_UEFI_VARIABLE_NAME,
-                &gTb710fuOneShotSlotVariableGuid,
-                EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_RUNTIME_ACCESS,
-                0,
-                NULL
-                );
 }

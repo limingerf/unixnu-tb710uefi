@@ -34,6 +34,7 @@
 #define SE_GENI_TX_FIFO_STATUS        0x0800U
 #define SE_GENI_RX_FIFO_STATUS        0x0804U
 #define SE_GENI_M_GP_LENGTH          0x0910U
+#define SE_HW_PARAM_0                 0x0E24U
 #define SE_HW_PARAM_1                 0x0E28U
 
 //
@@ -74,14 +75,16 @@
 #define SPI_TX_RX                     7U
 
 //
-// FIFO 参数（SE_HW_PARAM_1）
+// FIFO 参数（SE_HW_PARAM_0 = TX，SE_HW_PARAM_1 = RX）
 //
-#define TX_FIFO_WIDTH_SHFT            24U
-#define TX_FIFO_DEPTH_SHFT            16U
-#define RX_FIFO_WIDTH_SHFT            24U
-#define RX_FIFO_DEPTH_SHFT            16U
+// 寄存器里的 depth 是 FIFO 元素个数，width 是每个元素的位宽。
+// 8 位 SPI 默认按 4x8 打包，因此一个 32 位 FIFO 元素容纳 4 字节。
+//
+#define FIFO_DEPTH_SHFT               16U
+#define FIFO_DEPTH_MASK               0xFFU
+#define FIFO_BYTES_PER_WORD           4U
 
-#define MAX_FIFO_BYTES                64U
+#define MAX_FIFO_BYTES                256U
 #define POLL_LIMIT                    200000U
 
 typedef struct {
@@ -94,18 +97,57 @@ typedef struct {
 STATIC TB710FU_SPI_STATE  mSpi = { 0, 0, 0, FALSE };
 
 /**
-  读 GENI 状态寄存器判断命令是否结束。
+  把 RX FIFO 里已到达的数据搬到 RxBuffer。
+
+  GENI 在 FIFO 模式下不会自动把接收数据写进内存，必须在命令执行期间
+  持续排空 FIFO；否则总长度超过 FIFO 深度时后面的字节会溢出丢失。
+**/
+STATIC
+VOID
+DrainRxFifo (
+  IN     UINTN  Base,
+  IN     UINT8  *RxBuffer OPTIONAL,
+  IN     UINTN  RxLength,
+  IN OUT UINTN  *RxIndex
+  )
+{
+  UINT32  FifoStatus;
+  UINT32  Words;
+  UINT32  Fifo;
+  UINTN   Byte;
+
+  FifoStatus = MmioRead32 (Base + SE_GENI_RX_FIFO_STATUS);
+  Words      = FifoStatus & 0x01FFFFFFU;
+
+  while (Words > 0) {
+    Fifo = MmioRead32 (Base + SE_GENI_RX_FIFO0);
+    for (Byte = 0; Byte < FIFO_BYTES_PER_WORD; Byte++) {
+      if ((RxBuffer != NULL) && (*RxIndex < RxLength)) {
+        RxBuffer[*RxIndex] = (UINT8)(Fifo >> (Byte * 8));
+        (*RxIndex)++;
+      }
+    }
+    Words--;
+  }
+}
+
+/**
+  读 GENI 状态寄存器判断命令是否结束，同时排空 RX FIFO。
 **/
 STATIC
 EFI_STATUS
 WaitCommandDone (
-  IN UINTN Base
+  IN     UINTN  Base,
+  IN     UINT8  *RxBuffer OPTIONAL,
+  IN     UINTN  RxLength,
+  IN OUT UINTN  *RxIndex
   )
 {
   UINTN   Poll;
   UINT32  Irq;
 
   for (Poll = 0; Poll < POLL_LIMIT; Poll++) {
+    DrainRxFifo (Base, RxBuffer, RxLength, RxIndex);
     Irq = MmioRead32 (Base + SE_GENI_M_IRQ_STATUS);
     if ((Irq & (M_CMD_DONE | M_CMD_FAILURE | M_ILLEGAL_CMD | M_CMD_ABORT | M_RX_FIFO_RD_ERR | M_RX_FIFO_WR_ERR)) != 0) {
       // 清状态
@@ -114,6 +156,7 @@ WaitCommandDone (
         DEBUG ((DEBUG_WARN, "Tb710fuSpi: 命令失败，IRQ 状态 0x%x\n", Irq));
         return EFI_DEVICE_ERROR;
       }
+      DrainRxFifo (Base, RxBuffer, RxLength, RxIndex);
       return EFI_SUCCESS;
     }
     MicroSecondDelay (1);
@@ -130,9 +173,10 @@ Tb710fuSpiInitialize (
   )
 {
   UINT32  Rev;
+  UINT32  HwParam0;
   UINT32  HwParam1;
-  UINT32  TxDepth;
-  UINT32  RxDepth;
+  UINT32  TxWords;
+  UINT32  RxWords;
   UINT32  Div;
 
   if (Base == 0) {
@@ -145,19 +189,21 @@ Tb710fuSpiInitialize (
     return EFI_NOT_READY;
   }
 
+  HwParam0 = MmioRead32 (Base + SE_HW_PARAM_0);
   HwParam1 = MmioRead32 (Base + SE_HW_PARAM_1);
-  TxDepth  = (HwParam1 >> TX_FIFO_DEPTH_SHFT) & 0x1F;
-  RxDepth  = (HwParam1 >> RX_FIFO_DEPTH_SHFT) & 0x1F;
+  TxWords  = (HwParam0 >> FIFO_DEPTH_SHFT) & FIFO_DEPTH_MASK;
+  RxWords  = (HwParam1 >> FIFO_DEPTH_SHFT) & FIFO_DEPTH_MASK;
 
-  if ((TxDepth == 0) || (TxDepth > 8) || (RxDepth == 0) || (RxDepth > 8)) {
-    // 归一化到保守值，避免越界写 FIFO
-    TxDepth = 2;
-    RxDepth = 2;
+  if ((TxWords == 0) || (TxWords > 64)) {
+    TxWords = 16;
+  }
+  if ((RxWords == 0) || (RxWords > 64)) {
+    RxWords = 16;
   }
 
   mSpi.Base    = Base;
-  mSpi.TxDepth = (UINTN)1 << TxDepth;
-  mSpi.RxDepth = (UINTN)1 << RxDepth;
+  mSpi.TxDepth = (UINTN)TxWords * FIFO_BYTES_PER_WORD;
+  mSpi.RxDepth = (UINTN)RxWords * FIFO_BYTES_PER_WORD;
 
   if (mSpi.TxDepth > MAX_FIFO_BYTES) {
     mSpi.TxDepth = MAX_FIFO_BYTES;
@@ -230,14 +276,20 @@ Tb710fuSpiTransfer (
   EFI_STATUS  Status;
   UINT32      Opcode;
   UINTN       Index;
+  UINTN       RxIndex;
   UINT32      Fifo;
 
   if (!mSpi.Ready || (Base != mSpi.Base)) {
     return EFI_NOT_READY;
   }
 
-  if ((TxLength > mSpi.TxDepth) || (RxLength > mSpi.RxDepth)) {
+  // TX 必须在启动命令前全部压入 FIFO，所以受 FIFO 深度限制；
+  // RX 在等待命令完成的过程中持续排空，不再受 FIFO 深度限制。
+  if ((TxLength > mSpi.TxDepth) || (RxLength > 0x10000U)) {
     return EFI_BAD_BUFFER_SIZE;
+  }
+  if ((TxLength > 0) && (TxBuffer == NULL)) {
+    return EFI_INVALID_PARAMETER;
   }
 
   if ((TxLength == 0) && (RxLength == 0)) {
@@ -275,21 +327,12 @@ Tb710fuSpiTransfer (
   // 发起命令
   MmioWrite32 (Base + SE_GENI_M_CMD0, (Opcode << M_OPCODE_SHFT));
 
-  Status = WaitCommandDone (Base);
+  RxIndex = 0;
+  Status  = WaitCommandDone (Base, RxBuffer, RxLength, &RxIndex);
   if (EFI_ERROR (Status)) {
     // 尝试取消并复位通道
     MmioWrite32 (Base + SE_GENI_M_CMD_CTRL_REG, BIT1 | BIT2);
     return Status;
-  }
-
-  // 读回 RX FIFO
-  if ((RxBuffer != NULL) && (RxLength > 0)) {
-    for (Index = 0; Index < RxLength; Index++) {
-      if ((Index % 4) == 0) {
-        Fifo = MmioRead32 (Base + SE_GENI_RX_FIFO0);
-      }
-      RxBuffer[Index] = (UINT8)(Fifo >> ((Index % 4) * 8));
-    }
   }
 
   return EFI_SUCCESS;

@@ -9,6 +9,11 @@
 > **状态更新（2026-11-25 晚）**：本报告最初是静态审查；随后已按报告修复代码并重新编译。
 > 下面的问题描述保留作为回归清单，标题后的【状态】表示当前工作区代码状态。
 > **仍未实机验证**；标为“未彻底”或“未修复”的项目不要当成已完成。
+>
+> **第三轮补充（2026-11-25 20:40）**：又补了 4 个确定性缺陷——面板电源 I2C
+> 成功/失败判断写反、ADC5 清 EOC 写到状态寄存器、SPI FIFO 深度解析错误导致
+> 68 字节触控读取必然失败、UFS `DevicePath` 分配失败会连带 BlockIo 不安装；
+> 同时删除了一次性切槽死代码。详见文末“第三轮补充审查”。
 
 ---
 
@@ -292,8 +297,11 @@ EDK2 `CopyMem` 不保证 memmove 语义。
 
 仍未修复：
 
-- P2-6 配置仍从任意 SimpleFileSystem 卷读取，首个命中优先，无签名；U 盘同名文件可覆盖。
-- P2-17 一次性切槽 `TBSLOT1/2`、`ONESHOT_FILE` 死代码仍在。
+- P2-6 已缓解：配置只从“非可移动、有介质”的卷读取，短读会丢弃半截配置，并跳过
+  UTF-8 BOM；但仍是枚举顺序第一个命中的内置卷，且没有签名校验，多内置盘同名文件
+  仍可能覆盖预期配置。
+- ~~P2-17~~ 已修复：一次性切槽（`TBSLOT1/2`、`ONESHOT_FILE`）整段删除，相关 GUID、
+  头文件声明与 INF 依赖一并移除（约 476 行）。
 
 ## 修复中补出的额外问题
 
@@ -305,12 +313,115 @@ EDK2 `CopyMem` 不保证 memmove 语义。
 3. `VerifyGptCopy()` 原来只校验 GPT 头 CRC，分区项写坏也可能通过；已补回读分区项 CRC。
 4. CDC `SerialWrite()` 出错时没有回写实际发送字节数；已补 `*BufferSize = Offset`。
 
+## 第三轮补充审查（2026-11-25 20:40）
+
+这一轮把驱动和 Linux 主线/厂商头文件逐项对照，补出 4 个此前报告没有记录、
+但会直接让功能失效的确定性缺陷。
+
+### 1. 面板电源 I2C 初始化判断写反【已修复】
+
+`Tb710fuPanelPowerDxe.c` 的 `InitializeTb710fuPanelPower()` 原来是：
+
+```c
+Status = Tb710fuI2cInitialize (Base, 400000U);
+if (!EFI_ERROR (Status)) {
+  mI2cOk = TRUE;
+  DEBUG ((DEBUG_WARN, "...I2C6 初始化失败..."));
+  return EFI_SUCCESS;
+}
+```
+
+I2C 初始化**成功**时反而提前返回，SY7758/AW37504 从不探测，`PanelPower`
+协议从不安装；I2C 失败时却继续用 I2C 并安装协议。结果是诊断里永远
+“panel power protocol not found”，偏压和背光也永远不会被配置。
+
+已改为 `if (EFI_ERROR (Status)) { ...失败日志...; return EFI_SUCCESS; }`，
+成功后再置 `mI2cOk = TRUE` 并继续探测。
+
+### 2. ADC5 清 EOC 写错寄存器，并多触发一次转换【已修复】
+
+`Tb710fuBatteryDxe.c` 原先把 `ADC5_EOC_CLR` 定义成 `0x4A`。按
+`qcom-spmi-adc5-gen3.c`，`ADC5_GEN3_EOC_CLR = 0x4B`，`0x4A` 是
+`ADC5_GEN3_EOC_STS`（状态寄存器）。写 1 到状态寄存器并不会清 EOC；
+更糟的是读完 `DATA0` 后又写了 `PERPH_CH = 0` 并再次 `CONV_REQ = BIT0`
+（这是 Linux 温度阈值 work 路径的片段）。下一次读别的通道会立刻看到
+上一次遗留的 EOC，直接读到前一个通道的结果。
+
+已改为 `ADC5_EOC_CLR 0x4B`，并删除读完数据后的 `PERPH_CH`/`CONV_REQ`
+三行及不再使用的 `ADC5_PERPH_CH` 宏。
+
+### 3. SPI FIFO 深度解析错误，触控读取必然失败【已修复】
+
+`Tb710fuSpiLib.c` 原来把 TX/RX 深度都从 `SE_HW_PARAM_1` 取，且用
+`1 << depth` 换算字节数。按 `geni-se.h`：
+
+- `SE_HW_PARAM_0 (0xE24)` 是 TX 参数，`SE_HW_PARAM_1 (0xE28)` 是 RX 参数；
+- depth 字段（bits 21:16，3.10 起 23:16）是 **FIFO 元素个数**，不是 log2；
+- width 字段（bits 29:24）才是每个元素的位宽。
+
+原解析再被 `MAX_FIFO_BYTES = 64` 截断，`TxDepth`/`RxDepth` 恒为 64 字节。
+而 `Tb710fuTouchDxe` 一次请求 `NVT_RX_BYTES = 68`（10 条 6 字节记录 +
+8 字节帧头余量），`RxLength > RxDepth` 必然返回 `EFI_BAD_BUFFER_SIZE`，
+触控在 UEFI 里永远不可用。原实现还只在命令完成后一次性读 RX FIFO，
+总长度超过 FIFO 深度时会丢字节。
+
+已改为：分别从 `SE_HW_PARAM_0/1` 取 depth 元素数（越界/为 0 回退 16），
+按“每个 32 位元素 4 字节”换算并夹到 256；新增 `DrainRxFifo()`，在
+`WaitCommandDone()` 的轮询循环内和命令完成/失败后持续按
+`SE_GENI_RX_FIFO_STATUS` 的低 25 位排空 `SE_GENI_RX_FIFO0`；
+`Tb710fuSpiTransfer()` 去掉 `RxLength > RxDepth` 限制（保留 64 KiB 上限
+和 TX 深度校验）。
+
+### 4. UFS `DevicePath` 分配失败会连带 BlockIo 不安装【已修复】
+
+`Tb710fuUfsDxe.c` 用一次 `InstallMultipleProtocolInterfaces()` 同时装
+DevicePath 和 BlockIo，并在 `DevicePath == NULL` 时把 Guid 传成 `NULL`。
+UEFI 规范不允许 NULL Guid，这个调用会整体返回 `EFI_INVALID_PARAMETER`，
+BlockIo 也不会安装——内存紧张时整块 UFS 盘会直接消失。
+
+已拆成两次安装：先无条件装 BlockIo，成功后再尝试装 DevicePath；DevicePath
+分配/安装失败只降级为警告，不再影响块设备。
+
+### 同时修正的菜单/配置/槽位问题
+
+- `Tb710fuMenu.c`：`FillRect()` 补上与 `PutPixel()` 一致的 BGR 交换（原来
+  底色在 `PixelRedGreenBlue` 屏上是反的）；`MenuItemHeight()` 加
+  `mItemCount == 0` 防除零；`SerialPoll()` 加 `mSerialPolling` 重入保护；
+  “启动系统”和“超时默认 boot”两条返回 BDS 的路径补
+  `StartSerialBackground()`（原来只有隐藏菜单/显示失败路径启动 CDC 后台，
+  正常启动后串口命令全部失效）；确认框文案去掉 `\n`（`DrawText` 不支持
+  换行）；`ActiveSlot == UNKNOWN` 时“另一槽”显示“未知”而不是错标成 A；
+  删除一次性切槽的菜单显示行和变量。
+- `Tb710fuMenuConfig.c`：按 BlockIo 跳过 `RemovableMedia` 或无介质的卷；
+  短读（`Size != DeclaredSize`）丢弃半截配置；跳过 UTF-8 BOM（Windows
+  记事本保存的配置原本会让 `[boot]` 匹配失败并静默回退默认菜单）。
+- `Tb710fuBootSlotLib.c`：新增 `IsUsableDisk()`，在 `InspectDisk`、
+  `Tb710fuSlotQuery`、`Tb710fuBootSlotWriteBcb`、`Tb710fuSlotDetectUefiSlot`
+  统一拒绝可移动/无介质/逻辑分区，避免 U 盘 GPT 接管槽位切换或 BCB 落到
+  U 盘 misc；`Tb710fuSlotDetectUefiSlot()` 补主 GPT 头 CRC 和分区项 CRC
+  校验；整段删除一次性切槽死代码（约 476 行），并清理相关 GUID、头文件
+  声明与 INF 依赖。
+
+### 本轮仍未处理
+
+- P0-4：厂商 `UFSDxe` 仍先于自建驱动加载；需要实机确认最终发布 BlockIo
+  的是哪一个驱动，才能决定是否强制走自建 UFS。
+- I2C-1：TLMM GPIO56/57 仍未配置，面板电源 I2C 大概率仍然不通；本轮只保证
+  失败时不再反转控制流。
+- CDC-1：`SerialReset()` 仍不重置端点。
+- `DoCdcTest()` 在 `mSlotOk == FALSE` 时仍打印 `active=0`，属日志美观问题。
+
 ## 验证状态
 
 - 第一轮 C 修改、字体重生成后的第二轮、Display/GPT 补丁后的第三轮，均编译成功。
-- 最终构建日志：`/tmp/build_fix3.log`；`FVMAIN` 99% 满，剩余 2560 字节。
-- 最终产物：`Artifacts/SILICIUM_UEFI.fd`，3,145,728 字节，
-  SHA-256 `f26ea598b14957255d446a9c9816775f28d2fb7bcfdd95feb62d5421d404a9d8`。
-- 所有 UFS/CDC/GPT/BCB/EDL 行为仍未实机验证；不要把“编译通过”当作“功能验证通过”。
+- 第三轮补充修复后的构建日志：`/tmp/build_fix5.log`；`FVMAIN` 99% 满，
+  剩余 3072 字节（`FVMAIN_COMPACT` 使用 1,331,520 / 3,145,728）。
+- 当前产物：`Artifacts/SILICIUM_UEFI.fd`，3,145,728 字节，
+  SHA-256 `667063bfc04cf3f49cbef464ff62f25858feeda9d6d1ecd8ee52c4470f01d5b9`。
+- 上一版（第二轮）SHA-256 为
+  `f26ea598b14957255d446a9c9816775f28d2fb7bcfdd95feb62d5421d404a9d8`，
+  仅用于区分产物。
+- 所有 UFS/CDC/GPT/BCB/EDL、面板电源、ADC、SPI/触控行为仍未实机验证；
+  不要把“编译通过”当作“功能验证通过”。
 - 旧报告中的 I2C-1（TLMM GPIO56/57 未配置）、CDC-1（`SerialReset` 不重置端点）
   仍是已知限制，未在本次修改中处理。

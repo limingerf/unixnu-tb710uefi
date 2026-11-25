@@ -6,9 +6,7 @@
        后缀的 A/B 分区；
     2. 读取 / 写入 GPT 分区项 Attributes 的 AB_PARTITION_ATTR_SLOT_ACTIVE
        位（bit0），并重算分区项 CRC 与主/备 GPT 头 CRC 后落盘；
-    3. 提供“临时切槽”（一次性切槽）记录的存取：把原槽位写进 UEFI 变量，
-       下次进入固件时由调用者按需还原；
-    4. 提供 misc 分区 BCB 的 bootonce 命令写入（保留给 ABL 侧动作）。
+    3. 提供 misc 分区 BCB 的 bootonce 命令写入（保留给 ABL 侧动作）。
 
   依据：
     - AOSP hardware/qcom/bootctrl/boot_control.cpp 的 set_active_boot_slot()
@@ -111,57 +109,6 @@ Tb710fuSlotSetActive (
   IN  UINT8                  TargetSlot,
   IN  BOOLEAN                DryRun,
   OUT TB710FU_SLOT_APPLY_RESULT *Result OPTIONAL
-  );
-
-/**
-  记录一次性切槽：目标槽 + 原槽位。
-
-  @retval EFI_SUCCESS  记录成功。
-**/
-EFI_STATUS
-EFIAPI
-Tb710fuSlotSaveOneShot (
-  IN UINT8 TargetSlot,
-  IN UINT8 PreviousSlot
-  );
-
-/**
-  读取一次性切槽记录。未设置时返回 EFI_NOT_FOUND。
-**/
-EFI_STATUS
-EFIAPI
-Tb710fuSlotLoadOneShot (
-  OUT UINT8 *TargetSlot,
-  OUT UINT8 *PreviousSlot
-  );
-
-/**
-  清除一次性切槽记录。
-**/
-EFI_STATUS
-EFIAPI
-Tb710fuSlotClearOneShot (
-  VOID
-  );
-
-/**
-  在启动早期消费一次性切槽记录（两阶段状态机）。
-
-  记录设计：
-    TBSLOT1 <目标> <原槽> —— 菜单刚登记，尚未写 GPT
-    TBSLOT2 <原槽> 0      —— 已写进 GPT，等待下一次启动还原
-
-  本函数在 DXE 早期、BDS 之前调用一次：
-    - 遇到 TBSLOT1：把活动槽改为目标槽，然后改写为 TBSLOT2；
-    - 遇到 TBSLOT2：把活动槽还原，并删除记录。
-
-  @retval EFI_SUCCESS   处理完成（含“本次没有记录”）。
-  @retval EFI_NOT_FOUND 没有待处理的记录。
-**/
-EFI_STATUS
-EFIAPI
-Tb710fuSlotOneShotConsume (
-  VOID
   );
 
 /**

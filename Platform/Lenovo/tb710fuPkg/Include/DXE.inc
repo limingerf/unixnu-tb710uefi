@@ -58,7 +58,7 @@
   INF Binaries/tb710fu/QcomPkg/Drivers/SmemDxe/SmemDxe.inf
 
   #
-  # 一次性切槽必须在 BDS 读启动项之前处理，因此放在 BdsDxe 前面
+  # 槽位自检放在 BDS 读启动项之前
   #
   INF tb710fuPkg/Drivers/Tb710fuSlotDxe/Tb710fuSlotDxe.inf
 

@@ -97,6 +97,7 @@ STATIC TB710FU_MENU_ACTION mDefaultAction;
 STATIC UINT8    mSerialLine[64];
 STATIC UINTN    mSerialLineLen;
 STATIC EFI_EVENT mSerialTimer;
+STATIC BOOLEAN  mSerialPolling;
 
 STATIC VOID SerialPrint (IN CHAR8 *Text);
 STATIC VOID DoCdcTest (VOID);
@@ -112,6 +113,9 @@ MenuItemHeight (
   UINT32  Height;
 
   if (mHeight <= 360) {
+    return 120;
+  }
+  if (mItemCount == 0) {
     return 120;
   }
   Available = mHeight - 220U - 140U - (UINT32)(mItemCount - 1) * LAYOUT_ITEM_GAP;
@@ -159,6 +163,10 @@ FillRect (
 {
   UINT32  Row;
   UINT32  Col;
+
+  if (mBgrOrder) {
+    Color = ((Color & 0x00FF0000) >> 16) | (Color & 0x0000FF00) | ((Color & 0x000000FF) << 16);
+  }
 
   for (Row = 0; Row < H; Row++) {
     UINT32 Yy = Y + Row;
@@ -566,7 +574,6 @@ DrawRightPanel (
   CHAR16  Buffer[96];
   UINT32  LineH;
   UINT8   Other;
-  BOOLEAN OneShot;
 
   X     = LAYOUT_RIGHT_X;
   Y     = 220;
@@ -585,7 +592,8 @@ DrawRightPanel (
     StatusLine (X + 40, Y, L"当前活动槽", Buffer, COLOR_OK);
     Y += LineH;
 
-    Other = (mSlotInfo.ActiveSlot == TB710FU_SLOT_A) ? TB710FU_SLOT_B : TB710FU_SLOT_A;
+    Other = (mSlotInfo.ActiveSlot == TB710FU_SLOT_A) ? TB710FU_SLOT_B :
+            ((mSlotInfo.ActiveSlot == TB710FU_SLOT_B) ? TB710FU_SLOT_A : TB710FU_SLOT_UNKNOWN);
     UnicodeSPrint (Buffer, sizeof (Buffer), L"%s", Tb710fuSlotName (Other));
     StatusLine (X + 40, Y, L"另一槽", Buffer, COLOR_TEXT);
     Y += LineH;
@@ -595,22 +603,6 @@ DrawRightPanel (
     Y += LineH;
   } else {
     StatusLine (X + 40, Y, L"槽位", L"未找到 A/B 分区表", COLOR_WARN);
-    Y += LineH;
-  }
-
-  OneShot = FALSE;
-  {
-    UINT8 Target;
-    UINT8 Previous;
-    if (!EFI_ERROR (Tb710fuSlotLoadOneShot (&Target, &Previous))) {
-      OneShot = TRUE;
-      UnicodeSPrint (Buffer, sizeof (Buffer), L"已登记（目标槽 %s）", Tb710fuSlotName (Target));
-      StatusLine (X + 40, Y, L"一次性切槽", Buffer, COLOR_WARN);
-      Y += LineH;
-    }
-  }
-  if (!OneShot) {
-    StatusLine (X + 40, Y, L"一次性切槽", L"无待处理记录", COLOR_TEXT);
     Y += LineH;
   }
 
@@ -904,7 +896,8 @@ ShowSlotInfo (
     return;
   }
 
-  Other = (mSlotInfo.ActiveSlot == TB710FU_SLOT_A) ? TB710FU_SLOT_B : TB710FU_SLOT_A;
+  Other = (mSlotInfo.ActiveSlot == TB710FU_SLOT_A) ? TB710FU_SLOT_B :
+          ((mSlotInfo.ActiveSlot == TB710FU_SLOT_B) ? TB710FU_SLOT_A : TB710FU_SLOT_UNKNOWN);
   UnicodeSPrint (
     Text,
     sizeof (Text),
@@ -1169,9 +1162,12 @@ SerialPoll (
   UINT8       Ch;
   UINTN       Size;
 
-  if (mSerial == NULL) {
+  // 主循环和 10 ms 定时器都会调用本函数；派发命令可能阻塞数秒，
+  // 必须防止定时器在派发途中重入，把同一条命令拆成两次处理。
+  if ((mSerial == NULL) || mSerialPolling) {
     return;
   }
+  mSerialPolling = TRUE;
 
   for (;;) {
     Size = 1;
@@ -1192,6 +1188,8 @@ SerialPoll (
       mSerialLine[mSerialLineLen++] = Ch;
     }
   }
+
+  mSerialPolling = FALSE;
 }
 
 /**
@@ -1574,6 +1572,7 @@ UefiMain (
 
         if (PendingAction == ACTION_BOOT) {
           mLastEdges = Now;
+          StartSerialBackground ();
           return EFI_SUCCESS;
         }
 
@@ -1595,7 +1594,7 @@ UefiMain (
             UnicodeSPrint (
               Question,
               sizeof (Question),
-              L"切到安卓槽 %s 并重启？\n安卓开机后会自动切回本固件，下次重启回到本菜单。",
+              L"切到安卓槽 %s 并重启？安卓开机后会自动切回本固件，下次重启回到本菜单。",
               Tb710fuSlotName (AndroidSlot)
               );
           } else {
@@ -1664,6 +1663,7 @@ UefiMain (
     if (!PendingConfirm && (TimeoutMs != 0) && (ElapsedMs >= TimeoutMs)) {
       DEBUG ((DEBUG_INFO, "Tb710fuMenu: 超时无操作，执行默认项 %u\n", mDefaultIndex));
       if (mDefaultAction == ACTION_BOOT) {
+        StartSerialBackground ();
         return EFI_SUCCESS;
       }
 

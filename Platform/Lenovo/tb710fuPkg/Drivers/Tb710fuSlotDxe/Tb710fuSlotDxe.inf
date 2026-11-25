@@ -1,5 +1,5 @@
 ##
-# TB710FU 启动槽位 DXE（BDS 之前消费一次性切槽记录）
+# TB710FU 启动槽位 DXE（开机自检与日志）
 #
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 ##
@@ -26,9 +26,6 @@
   UefiBootServicesTableLib
   UefiDriverEntryPoint
   UefiLib
-
-[Guids]
-  gTb710fuOneShotSlotVariableGuid
 
 [Depex]
   TRUE
