@@ -42,6 +42,7 @@
   gTb710fuKeyProtocolGuid           ## CONSUMES
   gTb710fuTouchProtocolGuid         ## CONSUMES
   gTb710fuBatteryProtocolGuid       ## CONSUMES
+  gTb710fuPanelPowerProtocolGuid    ## CONSUMES
 
 [FixedPcd]
   gTb710fuPkgTokenSpaceGuid.PcdMenuTimeoutSeconds

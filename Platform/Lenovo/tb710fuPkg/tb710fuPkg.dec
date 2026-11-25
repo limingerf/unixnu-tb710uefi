@@ -97,6 +97,7 @@
   gTb710fuPkgTokenSpaceGuid.PcdI2c6Base|0x00A98000|UINT32|0x00000018
   gTb710fuPkgTokenSpaceGuid.PcdPanelBiasI2cAddr|0x3E|UINT8|0x00000019
   gTb710fuPkgTokenSpaceGuid.PcdPanelBacklightI2cAddr|0x2E|UINT8|0x0000001A
+  gTb710fuPkgTokenSpaceGuid.PcdTlmmBase|0x0F100000|UINT32|0x0000001B
 
   ## UFS 主机控制器
   gTb710fuPkgTokenSpaceGuid.PcdUfsHostControllerBase|0x01D84000|UINT64|0x00000030

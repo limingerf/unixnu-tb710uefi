@@ -26,6 +26,8 @@ typedef struct {
   UINT8    BiasVoutN;          // reg 0x01
 } TB710FU_PANEL_POWER_INFO;
 
+#define TB710FU_PANEL_DIAG_MAX  1024
+
 typedef struct _TB710FU_PANEL_POWER_PROTOCOL TB710FU_PANEL_POWER_PROTOCOL;
 
 typedef EFI_STATUS (EFIAPI *TB710FU_PANEL_GET_INFO)(
@@ -38,9 +40,20 @@ typedef EFI_STATUS (EFIAPI *TB710FU_PANEL_SET_BRIGHTNESS)(
   IN UINT16                        Brightness   // 0..4080
   );
 
+/**
+  生成一段 ASCII 诊断文本：TLMM GPIO56/57 原始配置、mux 0..15 试读
+  SY7758 ID 的结果（结束后恢复原配置）。用于 CDC 串口抓取。
+**/
+typedef EFI_STATUS (EFIAPI *TB710FU_PANEL_GET_DIAG)(
+  IN     TB710FU_PANEL_POWER_PROTOCOL  *This,
+  OUT    CHAR8                         *Text,
+  IN OUT UINTN                         *Size
+  );
+
 struct _TB710FU_PANEL_POWER_PROTOCOL {
   TB710FU_PANEL_GET_INFO       GetInfo;
   TB710FU_PANEL_SET_BRIGHTNESS SetBrightness;
+  TB710FU_PANEL_GET_DIAG       GetDiag;
 };
 
 

@@ -33,6 +33,7 @@
 #include "Protocol/Tb710fuBattery.h"
 #include "Protocol/Tb710fuKey.h"
 #include "Protocol/Tb710fuTouch.h"
+#include "Protocol/Tb710fuPanelPower.h"
 #include "Tb710fuFont.h"
 
 //
@@ -78,7 +79,7 @@ STATIC CONST MENU_ITEM  mItems[] = {
   { L"启动系统",        L"继续当前启动链（UniXNU / 已安装系统）",      ACTION_BOOT      },
   { L"启动安卓",        L"切到安卓槽并重启；安卓开机后自动切回本固件",  ACTION_PERMANENT },
   { L"槽位与固件信息",   L"查看活动槽、A/B 分区数与构建标记",           ACTION_ONESHOT   },
-  { L"USB 串口模式",     L"CDC-ACM 虚拟串口，用于上位机调试",          ACTION_CDC       },
+  { L"串口诊断",        L"经 CDC 输出 GPIO mux / I2C / 电池诊断",        ACTION_CDC       },
   { L"重启设备",        L"热重启，保留当前的槽位设置",                ACTION_REBOOT    },
   { L"关机",           L"断电关机，需长按电源键重新开机",              ACTION_SHUTDOWN  },
 };
@@ -95,6 +96,7 @@ STATIC BOOLEAN                       mBgrOrder;
 STATIC TB710FU_KEY_PROTOCOL    *mKeys;
 STATIC TB710FU_TOUCH_PROTOCOL  *mTouch;
 STATIC TB710FU_BATTERY_PROTOCOL *mBattery;
+STATIC TB710FU_PANEL_POWER_PROTOCOL *mPanelPower;
 STATIC EFI_SERIAL_IO_PROTOCOL  *mSerial;
 
 STATIC UINTN    mSelected;
@@ -890,12 +892,32 @@ DoSlotSwitch (
 
 STATIC
 VOID
+SerialPrint (
+  IN CHAR8  *Text
+  )
+{
+  UINTN  Size;
+
+  if ((mSerial == NULL) || (Text == NULL)) {
+    return;
+  }
+  Size = AsciiStrLen (Text);
+  if (Size != 0) {
+    mSerial->Write (mSerial, &Size, Text);
+  }
+}
+
+STATIC
+VOID
 DoCdcTest (
   )
 {
-  EFI_STATUS Status;
-  CHAR8      Banner[] = "TB710FU UEFI CDC-ACM ready\r\n";
-  UINTN      Size;
+  EFI_STATUS           Status;
+  CHAR8                Buffer[1200];
+  UINTN                Size;
+  UINTN                Len;
+  TB710FU_BATTERY_INFO Battery;
+  TB710FU_PANEL_POWER_INFO Panel;
 
   if (mSerial == NULL) {
     DrawToast (L"未找到串口协议（CDC 未启用）", COLOR_WARN);
@@ -903,13 +925,52 @@ DoCdcTest (
     return;
   }
 
-  Size   = AsciiStrLen (Banner);
-  Status = mSerial->Write (mSerial, &Size, Banner);
-  if (EFI_ERROR (Status)) {
-    DrawToast (L"串口写入失败，可能被存储模式占用", COLOR_DANGER);
+  SerialPrint ("\r\n== TB710FU UEFI DIAG ==\r\n");
+  Len  = AsciiSPrint (
+           Buffer, sizeof (Buffer),
+           "slot active=%u count=%u ab_parts=%u\r\n",
+           mSlotInfo.ActiveSlot, mSlotInfo.SlotCount, mSlotInfo.AbPartitionCount
+           );
+  SerialPrint (Buffer);
+  (VOID)Len;
+
+  if (mPanelPower != NULL) {
+    Size   = sizeof (Buffer);
+    Status = mPanelPower->GetDiag (mPanelPower, Buffer, &Size);
+    if (!EFI_ERROR (Status)) {
+      SerialPrint (Buffer);
+    } else {
+      SerialPrint ("panel diag failed\r\n");
+    }
+    Size = sizeof (Panel);
+    if (!EFI_ERROR (mPanelPower->GetInfo (mPanelPower, &Panel))) {
+      Len = AsciiSPrint (
+              Buffer, sizeof (Buffer),
+              "panel: backlight=%u id=0x%02x bias=%u voutp=0x%02x voutn=0x%02x\r\n",
+              Panel.BacklightPresent, Panel.BacklightId,
+              Panel.BiasPresent, Panel.BiasVoutP, Panel.BiasVoutN
+              );
+      SerialPrint (Buffer);
+    }
   } else {
-    DrawToast (L"已向串口发送测试字符串", COLOR_OK);
+    SerialPrint ("panel power protocol not found\r\n");
   }
+
+  if (mBattery != NULL) {
+    ZeroMem (&Battery, sizeof (Battery));
+    if (!EFI_ERROR (mBattery->GetInfo (mBattery, &Battery))) {
+      Len = AsciiSPrint (
+              Buffer, sizeof (Buffer),
+              "battery: %u mV %u%% estimated=%u state=%u adapter=%u\r\n",
+              Battery.VoltageMv, Battery.Percent,
+              Battery.Estimated, Battery.ChargeState, Battery.AdapterPresent
+              );
+      SerialPrint (Buffer);
+    }
+  }
+
+  SerialPrint ("== END DIAG ==\r\n");
+  DrawToast (L"诊断结果已发送到串口", COLOR_OK);
   gBS->Stall (2000000);
 }
 
@@ -987,6 +1048,7 @@ UefiMain (
   gBS->LocateProtocol (&gTb710fuKeyProtocolGuid, NULL, (VOID **)&mKeys);
   gBS->LocateProtocol (&gTb710fuTouchProtocolGuid, NULL, (VOID **)&mTouch);
   gBS->LocateProtocol (&gTb710fuBatteryProtocolGuid, NULL, (VOID **)&mBattery);
+  gBS->LocateProtocol (&gTb710fuPanelPowerProtocolGuid, NULL, (VOID **)&mPanelPower);
   gBS->LocateProtocol (&gEfiSerialIoProtocolGuid, NULL, (VOID **)&mSerial);
 
   mSlotOk = !EFI_ERROR (Tb710fuSlotQuery (&mSlotInfo, NULL, NULL, NULL));

@@ -23,7 +23,9 @@
   BaseLib
   BaseMemoryLib
   DebugLib
+  IoLib
   PcdLib
+  PrintLib
   Tb710fuI2cLib
   UefiBootServicesTableLib
   UefiDriverEntryPoint
@@ -36,6 +38,7 @@
   gTb710fuPkgTokenSpaceGuid.PcdI2c6Base
   gTb710fuPkgTokenSpaceGuid.PcdPanelBiasI2cAddr
   gTb710fuPkgTokenSpaceGuid.PcdPanelBacklightI2cAddr
+  gTb710fuPkgTokenSpaceGuid.PcdTlmmBase
 
 [Depex]
   TRUE
