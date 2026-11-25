@@ -13,7 +13,7 @@
 
 #include <Uefi.h>
 
-#define TB710FU_MENU_MAX_ITEMS  16
+#define TB710FU_MENU_MAX_ITEMS  12
 
 typedef enum {
   TB710FU_ACTION_BOOT = 0,
