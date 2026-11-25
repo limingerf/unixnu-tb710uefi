@@ -103,6 +103,8 @@ fastboot --set-active=b
   主线 DTS 已确认面板挂在 `mdss_dsi0/dsi1`（dual-DSI、sync），reset 为 TLMM 133，
   偏压 AW37504 在 i2c6@0x3e（TLMM 90/91），背光 SY7758 在 i2c6@0x2e；
   但 DSC 初始化序列未上游，故 UEFI 侧暂不自初始化。
+  主线驱动里的完整初始化序列、DSC 参数与时序已抽取到 `Resources/Panel/nt36532-init-sequence.md`
+  和 `Include/Tb710fuPanel.h`；要真正自初始化还缺 DSI 控制器/DSC 打包/AW37504+SY7758 三块。
 - **充电器块**：充电 PMIC 是 **PM8550B（SPMI SID 7，来自 `pm8550b.dtsi` 的 `pmic@7`）**；
   外设基址 0x1000 与寄存器偏移仍是 Qualcomm 充电块惯例，无逐板证据。
   主线把电池/充电交给 `pmic-glink`（ADSP QMI），UEFI 预启动阶段拿不到这条通道，
