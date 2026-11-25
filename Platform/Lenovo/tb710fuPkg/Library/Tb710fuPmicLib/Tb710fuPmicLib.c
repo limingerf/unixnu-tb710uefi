@@ -48,6 +48,9 @@
 // 命令行编码（Linux pmic_arb_fmt_cmd_v2）
 //
 #define SPMI_OP_READ               0x0FU
+#define SPMI_OP_WRITE              0x0EU
+#define SPMI_OBS_WDATA0            0x0010U
+#define SPMI_OBS_WDATA1            0x0014U
 
 //
 // 版本与规模
@@ -74,6 +77,19 @@ typedef struct {
 } TB710FU_SPMI_STATE;
 
 STATIC TB710FU_SPMI_STATE  mSpmi = { FALSE, 0, 0, NULL };
+
+/**
+  由 APID 求读写通道内寄存器地址（v7：0x1000 * APID）。
+**/
+STATIC
+UINTN
+WriteChannelBase (
+  IN UINT32 Apid
+  )
+{
+  return (UINTN)PcdGet64 (PcdSpmiChannelsBase) + (UINTN)(0x1000U * Apid);
+}
+
 
 /**
   由 APID 求观查者通道内寄存器地址。
@@ -310,6 +326,104 @@ ObserverRead (
 
   CopyMem (Buffer, &Data, ByteCount);
   return EFI_SUCCESS;
+}
+
+
+/**
+  发起一次 1..4 字节写并等待完成。
+**/
+STATIC
+EFI_STATUS
+WriteChannel (
+  IN UINT32       Apid,
+  IN UINT8        Sid,
+  IN UINT16       Addr,
+  IN UINT8        ByteCount,
+  IN CONST UINT8  *Buffer
+  )
+{
+  UINTN   Channel;
+  UINT32  Command;
+  UINT32  Status;
+  UINTN   Poll;
+  UINT32  Data;
+
+  Channel = WriteChannelBase (Apid);
+  Data    = 0;
+  CopyMem (&Data, Buffer, ByteCount);
+  MmioWrite32 (Channel + SPMI_OBS_WDATA0, Data);
+  if (ByteCount > 4) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Command = ((UINT32)SPMI_OP_WRITE << 27)
+            | ((UINT32)(Addr & 0xFF) << 4)
+            | ((UINT32)(ByteCount - 1) & 0x7);
+  MmioWrite32 (Channel + SPMI_OBS_CMD, Command);
+
+  for (Poll = 0; Poll < SPMI_POLL_LIMIT; Poll++) {
+    Status = MmioRead32 (Channel + SPMI_OBS_STATUS);
+    if ((Status & SPMI_STATUS_DONE) != 0) {
+      break;
+    }
+    if ((Status & (SPMI_STATUS_FAILED | SPMI_STATUS_DENIED | SPMI_STATUS_DROPPED)) != 0) {
+      break;
+    }
+    MicroSecondDelay (1);
+  }
+
+  if ((Status & SPMI_STATUS_DONE) == 0) {
+    return EFI_TIMEOUT;
+  }
+  if ((Status & SPMI_STATUS_FAILED) != 0) {
+    return EFI_DEVICE_ERROR;
+  }
+  if ((Status & SPMI_STATUS_DENIED) != 0) {
+    return EFI_ACCESS_DENIED;
+  }
+  if ((Status & SPMI_STATUS_DROPPED) != 0) {
+    return EFI_DEVICE_ERROR;
+  }
+  return EFI_SUCCESS;
+}
+
+EFI_STATUS
+EFIAPI
+Tb710fuPmicWrite8 (
+  IN UINT8  Sid,
+  IN UINT16 Addr,
+  IN UINT8  Value
+  )
+{
+  EFI_STATUS  Status;
+  UINT32      Apid;
+
+  Status = LookupApid (Sid, Addr, &Apid);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  return WriteChannel (Apid, Sid, Addr, 1, &Value);
+}
+
+EFI_STATUS
+EFIAPI
+Tb710fuPmicWrite16 (
+  IN UINT8  Sid,
+  IN UINT16 Addr,
+  IN UINT16 Value
+  )
+{
+  EFI_STATUS  Status;
+  UINT32      Apid;
+  UINT8       Bytes[2];
+
+  Bytes[0] = (UINT8)(Value & 0xFF);
+  Bytes[1] = (UINT8)((Value >> 8) & 0xFF);
+  Status   = LookupApid (Sid, Addr, &Apid);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  return WriteChannel (Apid, Sid, Addr, 2, Bytes);
 }
 
 EFI_STATUS

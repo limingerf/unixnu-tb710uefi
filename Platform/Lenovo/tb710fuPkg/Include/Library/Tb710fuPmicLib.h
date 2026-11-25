@@ -63,6 +63,29 @@ Tb710fuPmicIsReady (
   @retval EFI_ACCESS_DENIED      总线报告 denied（该通道不属于本 EE）。
   @retval EFI_TIMEOUT            状态位在轮询上限内没有置 DONE。
 **/
+/**
+  写 PMIC 8 位寄存器。
+  仅允许写当前 EE 拥有的 APID；其他 EE 的寄存器返回 EFI_ACCESS_DENIED。
+**/
+EFI_STATUS
+EFIAPI
+Tb710fuPmicWrite8 (
+  IN UINT8  Sid,
+  IN UINT16 Addr,
+  IN UINT8  Value
+  );
+
+/**
+  写 PMIC 16 位寄存器（两个连续字节，小端）。
+**/
+EFI_STATUS
+EFIAPI
+Tb710fuPmicWrite16 (
+  IN UINT8  Sid,
+  IN UINT16 Addr,
+  IN UINT16 Value
+  );
+
 EFI_STATUS
 EFIAPI
 Tb710fuPmicRead8 (

@@ -79,6 +79,9 @@
   gTb710fuPkgTokenSpaceGuid.PcdSpmiArbiterCoreBase|0x0C400000|UINT64|0x00000010
   gTb710fuPkgTokenSpaceGuid.PcdSpmiArbiterObsBase|0x0C440000|UINT64|0x00000011
   gTb710fuPkgTokenSpaceGuid.PcdSpmiOwnershipWindowBase|0x0C42D000|UINT64|0x00000012
+  gTb710fuPkgTokenSpaceGuid.PcdSpmiChannelsBase|0x0C500000|UINT64|0x0000001C
+  gTb710fuPkgTokenSpaceGuid.PcdAdc5Base|0x9000|UINT16|0x0000001D
+  gTb710fuPkgTokenSpaceGuid.PcdAdc5Sid|7|UINT8|0x0000001E
   gTb710fuPkgTokenSpaceGuid.PcdSpmiExecutionEnvironment|0|UINT8|0x00000013
 
   ## 电源键 / 音量键的 PMIC 位置

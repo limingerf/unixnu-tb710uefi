@@ -31,4 +31,5 @@
   gTb710fuPkgTokenSpaceGuid.PcdSpmiArbiterCoreBase
   gTb710fuPkgTokenSpaceGuid.PcdSpmiArbiterObsBase
   gTb710fuPkgTokenSpaceGuid.PcdSpmiOwnershipWindowBase
+  gTb710fuPkgTokenSpaceGuid.PcdSpmiChannelsBase
   gTb710fuPkgTokenSpaceGuid.PcdSpmiExecutionEnvironment

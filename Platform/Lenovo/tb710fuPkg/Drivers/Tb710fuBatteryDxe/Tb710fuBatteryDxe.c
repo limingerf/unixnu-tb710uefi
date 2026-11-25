@@ -24,6 +24,7 @@
 #include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
 #include <Library/PcdLib.h>
+#include <Library/TimerLib.h>
 #include <Library/PrintLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiDriverEntryPoint.h>
@@ -32,6 +33,25 @@
 #include "Library/Tb710fuPmicLib.h"
 #include "Protocol/Tb710fuBattery.h"
 #include "Tb710fuBoard.h"
+
+//
+// PM8550B ADC5 Gen3（SID 7，SDAM0 @ 0x9000）
+// 通道号见 dt-bindings/iio/qcom,spmi-adc5-gen3-pm8550b.h
+//
+#define ADC5_HS                  0x45U
+#define ADC5_HS_READY            0x01U
+#define ADC5_STATUS1             0x46U
+#define ADC5_STATUS1_EOC         BIT0
+#define ADC5_SID_REG             0x4FU
+#define ADC5_CONFIG_LEN          7U
+#define ADC5_CONV_REQ            0xE5U
+#define ADC5_CONV_REQ_BIT        BIT0
+#define ADC5_DATA0               0x5CU
+#define ADC5_EOC_CLR             0x4AU
+#define ADC5_PERPH_CH            0x50U
+#define ADC5_VBAT_CHGR           0x94U
+#define ADC5_VBAT_QBG            0x8FU
+#define ADC5_VPH_PWR             0x8EU
 
 //
 // 电压到电量的粗映射（锂离子放电曲线近似，仅用于指示）
@@ -99,6 +119,122 @@ VoltageToPercent (
   return 0;
 }
 
+
+/**
+  触发一次 ADC5 Gen3 转换并读原始码。
+
+  时序参考 Linux qcom-spmi-adc5-gen3.c：等 HS ready -> 写 7 字节配置
+  -> 写 CONV_REQ -> 轮询 STATUS1.EOC -> 读 DATA0/1 -> 清 EOC。
+**/
+STATIC
+EFI_STATUS
+Adc5ReadChannel (
+  IN  UINT8   Channel,
+  OUT UINT16  *Code
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       Config[ADC5_CONFIG_LEN];
+  UINT8       Value;
+  UINTN       Index;
+  UINTN       Poll;
+  UINT16      Base;
+  UINT8       Sid;
+
+  Base = (UINT16)PcdGet16 (PcdAdc5Base);
+  Sid  = (UINT8)PcdGet8 (PcdAdc5Sid);
+
+  // 1. 等 handshake ready
+  for (Poll = 0; Poll < 150; Poll++) {
+    if (!EFI_ERROR (Tb710fuPmicRead8 (Sid, (UINT16)(Base + ADC5_HS), &Value)) && (Value == ADC5_HS_READY)) {
+      break;
+    }
+    MicroSecondDelay (100);
+  }
+  if (Poll == 150) {
+    return EFI_TIMEOUT;
+  }
+
+  // 2. 读回现有配置，保留校准/抽取/平均参数，只改 SID、请求位、定时器、通道
+  for (Index = 0; Index < ADC5_CONFIG_LEN; Index++) {
+    Status = Tb710fuPmicRead8 (Sid, (UINT16)(Base + ADC5_SID_REG + Index), &Config[Index]);
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+  }
+  Config[0] = Sid & 0x0F;
+  Config[1] = 0x80;                      // CHAN_CONV_REQ
+  Config[2] = 0x01;                      // TIME_IMMEDIATE
+  Config[5] = Channel;                   // ADC_CH_SEL_CTL
+  if ((Config[3] & 0x30) == 0) {
+    Config[3] |= 0x08;                   // 默认 840us 抽取（若原值为 0）
+  }
+  Config[4] |= 0x80;                     // FAST_AVG enable
+  Config[6] &= 0x0F;
+
+  // 3. 写配置（SPMI 单次最多 4 字节，分两段）
+  Status = Tb710fuPmicWrite16 (Sid, (UINT16)(Base + ADC5_SID_REG), (UINT16)(Config[0] | (Config[1] << 8)));
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  Status = Tb710fuPmicWrite16 (Sid, (UINT16)(Base + ADC5_SID_REG + 2), (UINT16)(Config[2] | (Config[3] << 8)));
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  Status = Tb710fuPmicWrite16 (Sid, (UINT16)(Base + ADC5_SID_REG + 4), (UINT16)(Config[4] | (Config[5] << 8)));
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  Status = Tb710fuPmicWrite8 (Sid, (UINT16)(Base + ADC5_SID_REG + 6), Config[6]);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  // 4. 触发转换
+  Value  = ADC5_CONV_REQ_BIT;
+  Status = Tb710fuPmicWrite8 (Sid, (UINT16)(Base + ADC5_CONV_REQ), Value);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  // 5. 轮询 EOC（最长 500 ms）
+  for (Poll = 0; Poll < 500; Poll++) {
+    if (!EFI_ERROR (Tb710fuPmicRead8 (Sid, (UINT16)(Base + ADC5_STATUS1), &Value)) && ((Value & ADC5_STATUS1_EOC) != 0)) {
+      break;
+    }
+    MicroSecondDelay (1000);
+  }
+  if (Poll == 500) {
+    return EFI_TIMEOUT;
+  }
+
+  // 6. 读结果并清状态
+  Status = Tb710fuPmicRead16 (Sid, (UINT16)(Base + ADC5_DATA0), Code);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  Value  = 0x01;
+  Tb710fuPmicWrite8 (Sid, (UINT16)(Base + ADC5_EOC_CLR), Value);
+  Value  = 0x00;
+  Tb710fuPmicWrite8 (Sid, (UINT16)(Base + ADC5_PERPH_CH), Value);
+  Value  = ADC5_CONV_REQ_BIT;
+  Tb710fuPmicWrite8 (Sid, (UINT16)(Base + ADC5_CONV_REQ), Value);
+  return EFI_SUCCESS;
+}
+
+/**
+  ADC 原始码 -> 毫伏。PMIC5 Gen3 参考 1.875 V，vbat 通道预分压 1/3。
+**/
+STATIC
+UINT32
+AdcCodeToMillivolts (
+  IN UINT16 Code
+  )
+{
+  return (UINT32)(((UINT64)Code * 1875U * 3U) / 4096U);
+}
+
 /**
   读电池电压（毫伏）。
 **/
@@ -113,18 +249,17 @@ ReadBatteryVoltage (
   UINT32      Code;
   UINT32      Millivolts;
 
-  Status = Tb710fuPmicRead16 (
-             (UINT8)PcdGet8 (PcdPmicChargerSid),
-             (UINT16)(PcdGet16 (PcdPmicChargerPeripheralBase) + 0x00A0),
-             &Raw
-             );
+  // 先试充电器侧 VBAT_SNS（0x94），失败再试电量计侧（0x8F）
+  Status = Adc5ReadChannel (ADC5_VBAT_CHGR, &Raw);
+  if (EFI_ERROR (Status) || (Raw == 0) || (Raw == 0xFFFF)) {
+    Status = Adc5ReadChannel (ADC5_VBAT_QBG, &Raw);
+  }
   if (EFI_ERROR (Status)) {
     return Status;
   }
 
-  // 12 位 ADC，6V 满量程
-  Code       = Raw & 0x0FFF;
-  Millivolts = (Code * 6000U) / 4095U;
+  Code       = Raw;
+  Millivolts = AdcCodeToMillivolts (Raw);
 
   if ((Millivolts < 2500U) || (Millivolts > 5200U)) {
     DEBUG ((DEBUG_WARN, "Tb710fuBattery: 电压读数 0x%x -> %umV 不合理，按不可读处理\n", Raw, Millivolts));
@@ -303,6 +438,32 @@ BatteryGetDiag (
     Len += AsciiSPrint (Text + Len, Capacity - Len, "SPMI not ready\r\n");
     *Size = Len;
     return EFI_SUCCESS;
+  }
+
+  {
+    UINT8        Hs;
+    UINT8        St;
+    UINT16       Code;
+    UINT32       Mv;
+    UINTN        ChIndex;
+    CONST UINT8  Chans[] = { ADC5_VBAT_CHGR, ADC5_VBAT_QBG, ADC5_VPH_PWR, 0x9D };
+
+    Tb710fuPmicRead8 ((UINT8)PcdGet8 (PcdAdc5Sid), (UINT16)(PcdGet16 (PcdAdc5Base) + ADC5_HS), &Hs);
+    Tb710fuPmicRead8 ((UINT8)PcdGet8 (PcdAdc5Sid), (UINT16)(PcdGet16 (PcdAdc5Base) + ADC5_STATUS1), &St);
+    Len += AsciiSPrint (Text + Len, Capacity - Len, "ADC5 HS=0x%02x STATUS1=0x%02x\r\n", Hs, St);
+    for (ChIndex = 0; (ChIndex < ARRAY_SIZE (Chans)) && (Len < Capacity); ChIndex++) {
+      Status = Adc5ReadChannel (Chans[ChIndex], &Code);
+      if (EFI_ERROR (Status)) {
+        Len += AsciiSPrint (Text + Len, Capacity - Len, "ch 0x%02x: %r\r\n", Chans[ChIndex], Status);
+      } else {
+        Mv = AdcCodeToMillivolts (Code);
+        Len += AsciiSPrint (
+                 Text + Len, Capacity - Len,
+                 "ch 0x%02x: code=0x%04x -> %umV (1/3, 1.875V)\r\n",
+                 Chans[ChIndex], Code, Mv
+                 );
+      }
+    }
   }
 
   for (Page = 0; Page < 16; Page++) {

@@ -26,6 +26,7 @@
   PcdLib
   PrintLib
   Tb710fuPmicLib
+  TimerLib
   UefiBootServicesTableLib
   UefiDriverEntryPoint
   UefiLib
@@ -37,6 +38,9 @@
 [FixedPcd]
   gTb710fuPkgTokenSpaceGuid.PcdPmicChargerSid
   gTb710fuPkgTokenSpaceGuid.PcdPmicChargerPeripheralBase
+  gTb710fuPkgTokenSpaceGuid.PcdAdc5Base
+  gTb710fuPkgTokenSpaceGuid.PcdAdc5Sid
+  gTb710fuPkgTokenSpaceGuid.PcdSpmiChannelsBase
 
 [Depex]
   TRUE
