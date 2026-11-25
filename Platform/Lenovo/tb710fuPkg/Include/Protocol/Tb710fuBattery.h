@@ -40,8 +40,21 @@ typedef EFI_STATUS
   OUT TB710FU_BATTERY_INFO     *Info
   );
 
+#define TB710FU_BATTERY_DIAG_MAX  4096
+
+/**
+  输出充电器块 0x1000..0x10FF 的 16 位原始读数（ASCII，供 CDC 抓取），
+  并按 12 位/6V 量程标出落在 2.5–5.2V 的可疑 VBAT 寄存器。
+**/
+typedef EFI_STATUS (EFIAPI *TB710FU_BATTERY_GET_DIAG)(
+  IN     TB710FU_BATTERY_PROTOCOL *This,
+  OUT    CHAR8                    *Text,
+  IN OUT UINTN                    *Size
+  );
+
 struct _TB710FU_BATTERY_PROTOCOL {
   TB710FU_BATTERY_GET_INFO    GetInfo;
+  TB710FU_BATTERY_GET_DIAG    GetDiag;
 };
 
 typedef struct _TB710FU_CHARGER_PROTOCOL TB710FU_CHARGER_PROTOCOL;

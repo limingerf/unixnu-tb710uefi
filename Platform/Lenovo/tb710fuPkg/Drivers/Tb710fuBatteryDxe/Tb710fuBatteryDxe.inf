@@ -24,6 +24,7 @@
   BaseMemoryLib
   DebugLib
   PcdLib
+  PrintLib
   Tb710fuPmicLib
   UefiBootServicesTableLib
   UefiDriverEntryPoint

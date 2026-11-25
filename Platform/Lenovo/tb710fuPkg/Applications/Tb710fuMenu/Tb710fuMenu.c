@@ -913,7 +913,7 @@ DoCdcTest (
   )
 {
   EFI_STATUS           Status;
-  CHAR8                Buffer[1200];
+  CHAR8                Buffer[4096];
   UINTN                Size;
   UINTN                Len;
   TB710FU_BATTERY_INFO Battery;
@@ -966,6 +966,10 @@ DoCdcTest (
               Battery.Estimated, Battery.ChargeState, Battery.AdapterPresent
               );
       SerialPrint (Buffer);
+      Size = sizeof (Buffer);
+      if (!EFI_ERROR (mBattery->GetDiag (mBattery, Buffer, &Size))) {
+        SerialPrint (Buffer);
+      }
     }
   }
 

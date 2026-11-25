@@ -24,6 +24,7 @@
 #include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
 #include <Library/PcdLib.h>
+#include <Library/PrintLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiDriverEntryPoint.h>
 #include <Library/UefiLib.h>
@@ -256,6 +257,106 @@ ChargerGetState (
   return ReadChargeState (State, AdapterPresent);
 }
 
+
+/**
+  充电器块扫描：0x1000..0x10FF，每行 8 个 16 位值。
+**/
+STATIC
+EFI_STATUS
+EFIAPI
+BatteryGetDiag (
+  IN     TB710FU_BATTERY_PROTOCOL  *This,
+  OUT    CHAR8                     *Text,
+  IN OUT UINTN                     *Size
+  )
+{
+  UINTN       Capacity;
+  UINTN       Len;
+  UINT16      Base;
+  UINT32      Page;
+  UINT32      Index;
+  UINT32      Offset;
+  UINT16      Raw;
+  UINT32      Millivolts;
+  EFI_STATUS  Status;
+  UINT32      Candidates;
+
+  if ((Text == NULL) || (Size == NULL)) {
+    return EFI_INVALID_PARAMETER;
+  }
+  Capacity = *Size;
+  if (Capacity < 128) {
+    return EFI_BUFFER_TOO_SMALL;
+  }
+
+  Base = (UINT16)PcdGet16 (PcdPmicChargerPeripheralBase);
+  Len  = AsciiSPrint (
+           Text, Capacity,
+           "PMIC SID=%u charger scan 0x%04x..0x%04x (16-bit raw)\r\n",
+           PcdGet8 (PcdPmicChargerSid), Base, (UINT32)Base + 0xFFU
+           );
+  if (Len >= Capacity) {
+    return EFI_BUFFER_TOO_SMALL;
+  }
+
+  if (!mPmicOk) {
+    Len += AsciiSPrint (Text + Len, Capacity - Len, "SPMI not ready\r\n");
+    *Size = Len;
+    return EFI_SUCCESS;
+  }
+
+  for (Page = 0; Page < 16; Page++) {
+    Len += AsciiSPrint (Text + Len, Capacity - Len, "0x%04x:", (UINT32)Base + Page * 16U);
+    for (Index = 0; Index < 8; Index++) {
+      Offset = (UINT32)Base + Page * 16U + Index * 2U;
+      Status = Tb710fuPmicRead16 ((UINT8)PcdGet8 (PcdPmicChargerSid), (UINT16)Offset, &Raw);
+      if (EFI_ERROR (Status)) {
+        Len += AsciiSPrint (Text + Len, Capacity - Len, " ----");
+      } else {
+        Len += AsciiSPrint (Text + Len, Capacity - Len, " %04x", Raw);
+      }
+      if (Len >= Capacity) {
+        break;
+      }
+    }
+    if (Len < Capacity) {
+      Len += AsciiSPrint (Text + Len, Capacity - Len, "\r\n");
+    }
+    if (Len >= Capacity) {
+      break;
+    }
+  }
+
+  Candidates = 0;
+  if (Len < Capacity) {
+    Len += AsciiSPrint (Text + Len, Capacity - Len, "VBAT-like (12-bit, 6V full scale):\r\n");
+  }
+  for (Page = 0; (Page < 16) && (Len < Capacity) && (Candidates < 24); Page++) {
+    for (Index = 0; (Index < 8) && (Len < Capacity); Index++) {
+      Offset = (UINT32)Base + Page * 16U + Index * 2U;
+      if (EFI_ERROR (Tb710fuPmicRead16 ((UINT8)PcdGet8 (PcdPmicChargerSid), (UINT16)Offset, &Raw))) {
+        continue;
+      }
+      Millivolts = ((Raw & 0x0FFFU) * 6000U) / 4095U;
+      if ((Millivolts >= 2500U) && (Millivolts <= 5200U)) {
+        Len += AsciiSPrint (
+                 Text + Len, Capacity - Len,
+                 "0x%04x=0x%04x -> %umV\r\n",
+                 Offset, Raw, Millivolts
+                 );
+        Candidates++;
+      }
+    }
+  }
+  if ((Len < Capacity) && (Candidates == 0)) {
+    Len += AsciiSPrint (Text + Len, Capacity - Len, "none\r\n");
+  }
+
+  *Size = (Len < Capacity) ? Len : Capacity - 1;
+  Text[*Size] = '\0';
+  return EFI_SUCCESS;
+}
+
 EFI_STATUS
 EFIAPI
 InitializeTb710fuBattery (
@@ -267,6 +368,7 @@ InitializeTb710fuBattery (
   UINT32      VoltageMv;
 
   mBattery.GetInfo  = BatteryGetInfo;
+  mBattery.GetDiag  = BatteryGetDiag;
   mCharger.GetState = ChargerGetState;
 
   Status    = Tb710fuPmicInitialize ();
