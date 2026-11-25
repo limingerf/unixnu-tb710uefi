@@ -16,6 +16,7 @@
 | 显示（复用 ABL 扫描输出发布 GOP，3200x2000 / 32bpp） | ✅ 已编入 |
 | 电池 / 充电（PM8550B SPMI 只读，fail-closed） | ✅ 已编入；SID=7 来自主线 DTS，外设基址仍为推断 |
 | 触控（NT36532 轮询） | ✅ 已编入 |
+| 面板电源 / 背光（i2c6：AW37504 + SY7758 探测、亮度写） | ✅ 已编入，仅供阅读与调亮度；偏压寄存器不写 |
 | 按键（SPMI 采样 + SimpleTextIn/InputEx） | ✅ 已编入 |
 | UFS（自写 UFSHCI + BlockIo，含写后回读校验） | ✅ 已编入 |
 | USB CDC-ACM 串口（VID 0x2717 / PID 0x710F） | ✅ 已编入 |

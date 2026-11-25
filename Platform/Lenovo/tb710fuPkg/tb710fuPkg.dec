@@ -36,6 +36,10 @@
   #   为 NT36532 触控提供最小 SPI 读写传输。
   Tb710fuSpiLib|Include/Library/Tb710fuSpiLib.h
 
+  ##  @libraryclass  TB710FU GENI I2C 主控
+  #   i2c6 上 AW37504（偏压）与 SY7758（背光）的寄存器读写，FIFO/PIO 模式。
+  Tb710fuI2cLib|Include/Library/Tb710fuI2cLib.h
+
 [Guids]
   gTb710fuPkgTokenSpaceGuid = { 0x0F1D4F70, 0xB0C3, 0x4538, { 0xB7, 0xFC, 0x65, 0xC6, 0x13, 0xBB, 0x2D, 0x2A } }
 
@@ -51,6 +55,9 @@
 
   ## 触控设备协议（供菜单与自有界面读取坐标）
   gTb710fuTouchProtocolGuid = { 0xF255631C, 0x43F1, 0x41DF, { 0xBB, 0xF4, 0x87, 0x30, 0x06, 0x0A, 0xCF, 0xD1 } }
+
+  ## 面板电源/背光协议（AW37504 偏压 + SY7758 背光）
+  gTb710fuPanelPowerProtocolGuid = { 0x2F5C8A13, 0x7B4D, 0x4E62, { 0x9A, 0xC1, 0x3D, 0x58, 0x6E, 0x0B, 0x74, 0x22 } }
 
   ## 物理按键协议（菜单直接轮询，不依赖 ConSplitter）
   gTb710fuKeyProtocolGuid = { 0xEFCE7BDE, 0xD696, 0x493A, { 0x95, 0x12, 0x0F, 0xC1, 0xA0, 0xC7, 0x91, 0x11 } }
@@ -85,6 +92,11 @@
   gTb710fuPkgTokenSpaceGuid.PcdPmicChargerPeripheralBase|0x1000|UINT16|0x00000021
   gTb710fuPkgTokenSpaceGuid.PcdBatteryCapacityLowMv|3400|UINT16|0x00000022
   gTb710fuPkgTokenSpaceGuid.PcdBatteryCapacityHighMv|4350|UINT16|0x00000023
+
+  ## 面板偏压 / 背光（i2c6，基址来自 sm8650.dtsi 的 i2c@a98000）
+  gTb710fuPkgTokenSpaceGuid.PcdI2c6Base|0x00A98000|UINT32|0x00000018
+  gTb710fuPkgTokenSpaceGuid.PcdPanelBiasI2cAddr|0x3E|UINT8|0x00000019
+  gTb710fuPkgTokenSpaceGuid.PcdPanelBacklightI2cAddr|0x2E|UINT8|0x0000001A
 
   ## UFS 主机控制器
   gTb710fuPkgTokenSpaceGuid.PcdUfsHostControllerBase|0x01D84000|UINT64|0x00000030

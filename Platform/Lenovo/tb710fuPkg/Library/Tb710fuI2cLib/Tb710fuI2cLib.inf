@@ -1,0 +1,27 @@
+##
+# TB710FU QUPv3 GENI I2C 主控库（FIFO/PIO）
+#
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = Tb710fuI2cLib
+  FILE_GUID                      = A17C4D62-5E0B-4C7E-9E31-2B5A6C8D7E44
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = Tb710fuI2cLib
+
+[Sources]
+  Tb710fuI2cLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  tb710fuPkg/tb710fuPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  IoLib
+  TimerLib

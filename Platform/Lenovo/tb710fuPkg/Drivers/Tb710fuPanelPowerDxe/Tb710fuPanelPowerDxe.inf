@@ -1,0 +1,41 @@
+##
+# TB710FU 面板电源/背光 DXE（i2c6：AW37504 + SY7758）
+#
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = Tb710fuPanelPowerDxe
+  FILE_GUID                      = 8B2E4C71-6F3A-4D58-B0C9-7E1D2A5F93C6
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = InitializeTb710fuPanelPower
+
+[Sources]
+  Tb710fuPanelPowerDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  tb710fuPkg/tb710fuPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  PcdLib
+  Tb710fuI2cLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Protocols]
+  gTb710fuPanelPowerProtocolGuid
+
+[Pcd]
+  gTb710fuPkgTokenSpaceGuid.PcdI2c6Base
+  gTb710fuPkgTokenSpaceGuid.PcdPanelBiasI2cAddr
+  gTb710fuPkgTokenSpaceGuid.PcdPanelBacklightI2cAddr
+
+[Depex]
+  TRUE

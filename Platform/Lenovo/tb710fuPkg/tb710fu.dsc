@@ -79,6 +79,7 @@
   Tb710fuPmicLib|tb710fuPkg/Library/Tb710fuPmicLib/Tb710fuPmicLib.inf
   Tb710fuBootSlotLib|tb710fuPkg/Library/Tb710fuBootSlotLib/Tb710fuBootSlotLib.inf
   Tb710fuSpiLib|tb710fuPkg/Library/Tb710fuSpiLib/Tb710fuSpiLib.inf
+  Tb710fuI2cLib|tb710fuPkg/Library/Tb710fuI2cLib/Tb710fuI2cLib.inf
 
 [Components]
   #
@@ -91,6 +92,7 @@
   tb710fuPkg/Drivers/Tb710fuUfsDxe/Tb710fuUfsDxe.inf
   tb710fuPkg/Drivers/Tb710fuCdcDxe/Tb710fuCdcDxe.inf
   tb710fuPkg/Drivers/Tb710fuSlotDxe/Tb710fuSlotDxe.inf
+  tb710fuPkg/Drivers/Tb710fuPanelPowerDxe/Tb710fuPanelPowerDxe.inf
   tb710fuPkg/Applications/Tb710fuMenu/Tb710fuMenu.inf
 
 #
