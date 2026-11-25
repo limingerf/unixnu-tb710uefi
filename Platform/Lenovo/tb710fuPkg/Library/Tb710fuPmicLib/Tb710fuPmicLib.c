@@ -349,12 +349,12 @@ WriteChannel (
   UINT32  Data;
 
   Channel = WriteChannelBase (Apid);
-  Data    = 0;
-  CopyMem (&Data, Buffer, ByteCount);
-  MmioWrite32 (Channel + SPMI_OBS_WDATA0, Data);
   if (ByteCount > 4) {
     return EFI_INVALID_PARAMETER;
   }
+  Data = 0;
+  CopyMem (&Data, Buffer, ByteCount);
+  MmioWrite32 (Channel + SPMI_OBS_WDATA0, Data);
 
   Command = ((UINT32)SPMI_OP_WRITE << 27)
             | ((UINT32)(Addr & 0xFF) << 4)

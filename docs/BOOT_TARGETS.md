@@ -6,9 +6,9 @@
 
 | 目标 | 菜单项 | CDC 命令 | 触发方式 |
 |---|---|---|---|
-| A 槽 Fastbootd | Fastbootd（A槽） | `fastbootd` | 先把活动槽全部切到 A，再向 misc 写 BCB `boot-fastboot`，冷复位 |
-| 引导器 Fastboot | Fastboot（引导器） | `fastboot` / `bootloader` | 向 misc 写 BCB `bootonce-bootloader`，冷复位 |
-| A 槽 Recovery | Recovery（A槽） | `recovery` | 先把活动槽全部切到 A，再向 misc 写 BCB `boot-recovery` + `recovery\n`，冷复位 |
+| A 槽 Fastbootd | Fastbootd（A槽） | `fastbootd` | 先写 misc BCB `boot-fastboot`，成功后再把活动槽切到 A，冷复位 |
+| 引导器 Fastboot | Fastboot（引导器） | `fastboot` / `bootloader` | 向 misc 写 BCB `bootonce-bootloader`，只改 BCB、不改 GPT，冷复位 |
+| A 槽 Recovery | Recovery（A槽） | `recovery` | 先写 BCB `boot-recovery` + `recovery\n`，成功后再把活动槽切到 A，冷复位 |
 | EDL 9008 | EDL 9008 | `edl` / `9008` | 通过 QCOM SCM `TZ_FORCE_DLOAD` 置位下载模式，再冷复位 |
 
 ## BCB（misc）
@@ -28,7 +28,7 @@ struct RecoveryMessage {
 - `boot-recovery`：进入 recovery；`recovery[768]` 放 `recovery\n`。
 - `bootonce-bootloader`：ABL 一次性进入 bootloader fastboot。本机 `misc` 中已实测出现过该命令，命令名与本机 ABL 匹配。
 
-Fastbootd 与 Recovery 走的是 A/B 设备的常规路径：ABL 读取活动槽 `boot_a` 里的内核，再配 `recovery_a` 里的 ramdisk。因此动作里先确保 A 槽，避免 B 槽没有可用内核时启动失败。
+Fastbootd 与 Recovery 走的是 A/B 设备的常规路径：ABL 读取活动槽 `boot_a` 里的内核，再配 `recovery_a` 里的 ramdisk。因此动作里必须切到 A 槽；但写入顺序是“BCB 成功后再改 GPT”，避免 BCB 写失败时留下已经切槽、却进不了目标的状态。若改 GPT 失败，会把 BCB 清空回滚。
 
 ## EDL
 
@@ -77,5 +77,7 @@ TWRP 的 `TWFunc::Reboot(rb_edl)` 走的是：
 但本固件当前链接的是通用 `ArmPsciResetSystemLib`，它会忽略复位数据直接冷复位，
 所以这一个回退只有在换用 QCOM `ResetRuntimeDxe` 后才会真正生效。
 
-当前实现先走 SCM `TZ_FORCE_DLOAD`；SCM 失败才尝试平台专用复位。若两条路都不可用，
-设备会普通重启而不是进入 9008，界面无法在重启后报告结果。
+当前实现只走 SCM `TZ_FORCE_DLOAD`：成功后冷复位；SCM 协议缺失或调用失败时留在菜单并显示错误，
+不再调用 `EfiResetPlatformSpecific`。原因是本固件链接的 `ArmPsciResetSystemLib`
+把平台专用复位实现成普通 `ResetCold()`，
+忽略 `"EDL"` 复位数据；假装调用只会让设备普通重启，用户看不到“未进入 9008”的原因。

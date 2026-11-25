@@ -63,17 +63,22 @@ action = "edl"
 
 | action | 行为 |
 |---|---|
-| `boot` / `exit` / `android` | 返回 BDS 继续启动 |
-| `fastbootd` | 切 A 槽 + BCB `boot-fastboot` |
-| `fastboot` / `bootloader` | BCB `bootonce-bootloader` |
-| `recovery` | 切 A 槽 + BCB `boot-recovery` |
-| `edl` / `9008` | SCM `TZ_FORCE_DLOAD`，失败时尝试平台专用复位 `EDL` |
+| `boot` / `exit` | 返回 BDS 继续启动 |
+| `android` / `permanent` / `switch` | 永久切到安卓槽并重启（开机后由安卓模块切回） |
+| `fastbootd` | 先写 BCB `boot-fastboot`，成功后再切 A 槽 |
+| `fastboot` / `bootloader` | 只写 BCB `bootonce-bootloader`，不改 GPT |
+| `recovery` | 先写 BCB `boot-recovery` + `recovery\n`，成功后再切 A 槽 |
+| `edl` / `9008` | SCM `TZ_FORCE_DLOAD`；失败时留在菜单，不再假装平台复位可用 |
 | `slot` / `info` | 槽位信息 |
 | `diag` / `cdc` | 串口诊断 |
 | `reset` / `reboot` | 热重启 |
 | `shutdown` / `poweroff` | 关机 |
 
 `enabled = false` 可隐藏某一项。
+
+`[boot] default` 指向某个 `entry.id`，超时后执行该菜单项的动作；找不到时回退到第一项。
+`timeout = 0`：默认隐藏菜单，也不自动执行；`timeout < 0`：显示菜单并一直等待按键。
+强制显示（按住音量键）但配置没写 timeout 时同样一直等待，不使用任何内置兜底秒数。
 
 ## 标题与字库
 

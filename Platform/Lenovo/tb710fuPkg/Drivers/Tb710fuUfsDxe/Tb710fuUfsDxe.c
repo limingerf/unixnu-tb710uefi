@@ -47,19 +47,53 @@
 #define UFS_TIMEOUT_US        2000000ULL
 #define UFS_POLL_STEP_US      10
 #define UFS_MAX_SLOTS         8
-#define UFS_CHUNK_BYTES       0x10000     // 单条 SCSI 命令 64KiB
-#define UFS_MAX_PRD_ENTRIES   16U         // 64KiB / 4KiB 页
+//
+// 单条 SCSI 命令最多 60KiB：缓冲区首地址不一定是 4KiB 对齐，
+// 60KiB 最多跨 16 个 4KiB 页，仍能塞进 16 条 PRDT。
+//
+#define UFS_CHUNK_BYTES       0xF000
+#define UFS_MAX_PRD_ENTRIES   16U
 #define UFS_TRD_ALIGN         128
 
-#pragma pack(1)
-typedef struct {
-  UINT8   Type;
-  UINT8   SubType;
-  UINT8   Length[2];
-  UINT8   Lun;
-  UINT8   Rsvd[3];
-} TB710FU_UFS_NODE;
-#pragma pack()
+/**
+  判断一个 BlockIo 句柄的设备路径是否真的是 UFS，避免把 4K 的 USB/SD 设备误认为 UFS。
+**/
+STATIC
+BOOLEAN
+IsUfsDevicePath (
+  IN EFI_HANDLE  Handle
+  )
+{
+  EFI_DEVICE_PATH_PROTOCOL  *DevicePath;
+  EFI_DEVICE_PATH_PROTOCOL  *Node;
+  UINT8                     *Cursor;
+  UINT16                    NodeLength;
+
+  if (EFI_ERROR (gBS->HandleProtocol (Handle, &gEfiDevicePathProtocolGuid, (VOID **)&DevicePath)) ||
+      (DevicePath == NULL)) {
+    return FALSE;
+  }
+
+  Cursor = (UINT8 *)DevicePath;
+  while (TRUE) {
+    Node = (EFI_DEVICE_PATH_PROTOCOL *)Cursor;
+    if ((Node->Type == END_DEVICE_PATH_TYPE) &&
+        (Node->SubType == END_ENTIRE_DEVICE_PATH_SUBTYPE))
+    {
+      break;
+    }
+    if ((Node->Type == MESSAGING_DEVICE_PATH) && (Node->SubType == MSG_UFS_DP)) {
+      return TRUE;
+    }
+    NodeLength = ReadUnaligned16 ((UINT16 *)&Node->Length[0]);
+    if (NodeLength < sizeof (EFI_DEVICE_PATH_PROTOCOL)) {
+      break;
+    }
+    Cursor += NodeLength;
+  }
+
+  return FALSE;
+}
 
 typedef struct {
   EFI_HANDLE            Handle;
@@ -232,18 +266,25 @@ UfsScsiCommand (
   CmdUpiu->ExpDataTranLen = ExpLen;
   CopyMem (CmdUpiu->Cdb, Cdb, CdbLen);
 
-  // PRDT：按 4 KiB 页切分（最多 16 条），不假设缓冲区物理连续
+  // PRDT：按 4 KiB 页边界切分（最多 16 条），不假设缓冲区物理连续。
+  // 注意不能只按长度切：首地址未 4KiB 对齐时，第一条 PRD 会跨页。
   PrdtCount = 0;
   if ((Dir != UfsNoData) && (Length != 0)) {
     UINTN Offset = 0;
     while ((Offset < Length) && (PrdtCount < UFS_MAX_PRD_ENTRIES)) {
-      UINTN This = MIN (EFI_PAGE_SIZE, Length - Offset);
       UINT64 Addr = (UINT64)(UINTN)Buffer + Offset;
+      UINTN  PageRemain = EFI_PAGE_SIZE - (UINTN)(Addr & (EFI_PAGE_SIZE - 1));
+      UINTN  This = MIN (PageRemain, Length - Offset);
+
       Prdt[PrdtCount].DbCount  = (UINT16)(This - 1);
       Prdt[PrdtCount].DbAddr   = (UINT32)RShiftU64 (Addr, 2);
       Prdt[PrdtCount].DbAddrU  = (UINT32)RShiftU64 (Addr, 32);
       Offset += This;
       PrdtCount++;
+    }
+    if (Offset < Length) {
+      DEBUG ((DEBUG_ERROR, "Tb710fuUfs: PRDT 不足，长度 0x%x 只覆盖 0x%lx\n", Length, Offset));
+      return EFI_BAD_BUFFER_SIZE;
     }
   }
 
@@ -258,7 +299,10 @@ UfsScsiCommand (
   Trd->PrdtL  = PrdtCount;
   Trd->PrdtO  = 22;
 
-  // DMA 一致性：写回并失效 D-cache，避免控制器读到脏数据
+  // DMA 一致性：命令描述符、TRD 和数据缓冲区都必须先写回 D-cache。
+  // 只 flush 数据 buffer 不够，控制器读的是 Desc/Trl 里的旧副本。
+  WriteBackInvalidateDataCacheRange (Desc, mUfs->CmdDescStride);
+  WriteBackInvalidateDataCacheRange (Trd, sizeof (UTP_TRD));
   if ((Buffer != NULL) && (Length != 0)) {
     WriteBackInvalidateDataCacheRange (Buffer, Length);
   }
@@ -289,7 +333,10 @@ UfsScsiCommand (
     return EFI_TIMEOUT;
   }
 
-  // 控制器写完内存后，让 CPU 看到的不是旧的 cache line
+  // 控制器写完响应后，CPU 必须先失效对应 cache line，再读 Ocs/Response/Residual。
+  // 否则可能读到命令发出前的旧值，把失败当成功。
+  InvalidateDataCacheRange (RspUpiu, sizeof (UTP_RESPONSE_UPIU));
+  InvalidateDataCacheRange (Trd, sizeof (UTP_TRD));
   if ((Dir == UfsDataIn) && (Buffer != NULL) && (Length != 0)) {
     InvalidateDataCacheRange (Buffer, Length);
   }
@@ -371,8 +418,9 @@ UfsRw (
   IN VOID    *Buffer
   )
 {
-  UINT8  Cdb[10];
-  UINT32 Residual;
+  EFI_STATUS  Status;
+  UINT8       Cdb[10];
+  UINT32      Residual;
 
   Cdb[0] = IsWrite ? 0x2A : 0x28;
   Cdb[1] = 0;
@@ -385,14 +433,26 @@ UfsRw (
   Cdb[8] = (UINT8)(Blocks);
   Cdb[9] = 0;
 
-  return UfsScsiCommand (
-           Cdb,
-           sizeof (Cdb),
-           IsWrite ? UfsDataOut : UfsDataIn,
-           Buffer,
-           Blocks * mUfs->BlockSize,
-           &Residual
-           );
+  Residual = 0;
+  Status = UfsScsiCommand (
+             Cdb,
+             sizeof (Cdb),
+             IsWrite ? UfsDataOut : UfsDataIn,
+             Buffer,
+             Blocks * mUfs->BlockSize,
+             &Residual
+             );
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  if (Residual != 0) {
+    DEBUG ((DEBUG_ERROR, "Tb710fuUfs: %a 短传输，LBA=0x%lx 块数=%u 剩余=%u\n",
+            IsWrite ? "WRITE" : "READ", Lba, Blocks, Residual));
+    return EFI_DEVICE_ERROR;
+  }
+
+  return EFI_SUCCESS;
 }
 
 /**
@@ -533,8 +593,26 @@ UfsFlushBlocks (
   IN EFI_BLOCK_IO_PROTOCOL *This
   )
 {
-  // 每条命令同步完成，无缓存需要刷写
-  return EFI_SUCCESS;
+  UINT8       Cdb[10];
+  EFI_STATUS  Status;
+
+  if (mUfs == NULL) {
+    return EFI_NOT_READY;
+  }
+
+  //
+  // SCSI SYNCHRONIZE CACHE(10)：LBA=0、块数=0 表示刷整个设备。
+  // BlockIo 的写完成只代表数据进了 UFS 设备缓存，GPT/BCB 要落盘必须再发这条命令。
+  //
+  ZeroMem (Cdb, sizeof (Cdb));
+  Cdb[0] = 0x35;
+
+  Status = UfsScsiCommand (Cdb, sizeof (Cdb), UfsNoData, NULL, 0, NULL);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "Tb710fuUfs: SYNCHRONIZE CACHE 失败 (%r)\n", Status));
+  }
+
+  return Status;
 }
 
 STATIC
@@ -612,7 +690,7 @@ UfsHostInit (
     return EFI_DEVICE_ERROR;
   }
 
-  // UTRL
+  // UTRL：多分配一个对齐余量页，但只清零实际表大小，避免对齐后越界清零。
   TrlSize = Nutrs * sizeof (UTP_TRD);
   Pages   = EFI_SIZE_TO_PAGES (TrlSize + UFS_TRD_ALIGN);
   Status  = gBS->AllocatePages (AllocateAnyPages, EfiBootServicesData, Pages, (EFI_PHYSICAL_ADDRESS *)&mUfs->Trl);
@@ -622,6 +700,7 @@ UfsHostInit (
   ZeroMem (mUfs->Trl, Pages * EFI_PAGE_SIZE);
   // 128 字节对齐
   mUfs->Trl = (UTP_TRD *)ALIGN_VALUE ((UINTN)mUfs->Trl, UFS_TRD_ALIGN);
+  ZeroMem (mUfs->Trl, TrlSize);
 
   // 命令描述符区：每槽 1KB（128 对齐）
   mUfs->CmdDescStride = 1024;
@@ -632,6 +711,7 @@ UfsHostInit (
   }
   ZeroMem (mUfs->CmdDesc, Pages * EFI_PAGE_SIZE);
   mUfs->CmdDesc = (UINT8 *)ALIGN_VALUE ((UINTN)mUfs->CmdDesc, UFS_TRD_ALIGN);
+  ZeroMem (mUfs->CmdDesc, Nutrs * mUfs->CmdDescStride);
 
   UfsWrite (UFS_HC_UTRLRSR_OFFSET, 0);
   UfsWrite (UFS_HC_UTRLBA_OFFSET, (UINT32)(UINTN)mUfs->Trl);
@@ -681,7 +761,7 @@ InitializeTb710fuUfs (
   UINT64                  LastLba;
   UINT32                  BlockSize;
   UINT8                   *DevicePath;
-  TB710FU_UFS_NODE        *Node;
+  UFS_DEVICE_PATH         *Node;
 
   if ((PcdGet8 (PcdUfsEnableSelfInit) == 0) || (PcdGet8 (PcdUfsEnableSelfInit) == 0xFF)) {
     DEBUG ((DEBUG_INFO, "Tb710fuUfs: PcdUfsEnableSelfInit=0，跳过自建 UFS 通道\n"));
@@ -697,9 +777,10 @@ InitializeTb710fuUfs (
     for (Index = 0; Index < HandleCount; Index++) {
       Status = gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&Existing);
       if (!EFI_ERROR (Status) && (Existing->Media != NULL) &&
-          (Existing->Media->BlockSize == 4096) && (Existing->Media->LastBlock > 0x100000))
+          (Existing->Media->BlockSize == 4096) && (Existing->Media->LastBlock > 0x100000) &&
+          IsUfsDevicePath (Handles[Index]))
       {
-        DEBUG ((DEBUG_INFO, "Tb710fuUfs: 已存在 4096 字节块设备（末块 0x%lx），让位给现有驱动\n",
+        DEBUG ((DEBUG_INFO, "Tb710fuUfs: 厂商 UFS BlockIo 已存在（末块 0x%lx），自建驱动让位\n",
                 Existing->Media->LastBlock));
         FreePool (Handles);
         return EFI_SUCCESS;
@@ -749,7 +830,7 @@ InitializeTb710fuUfs (
   mUfs->Media.MediaPresent     = TRUE;
   mUfs->Media.LogicalPartition = FALSE;
   mUfs->Media.ReadOnly         = !mUfs->AllowWrite;
-  mUfs->Media.WriteCaching     = FALSE;
+  mUfs->Media.WriteCaching     = TRUE;
   mUfs->Media.BlockSize        = BlockSize;
   mUfs->Media.IoAlign          = 4;   // PRDT 数据缓冲区要求字对齐
   mUfs->Media.LastBlock        = LastLba;
@@ -761,17 +842,18 @@ InitializeTb710fuUfs (
   mUfs->BlockIo.WriteBlocks = UfsWriteBlocks;
   mUfs->BlockIo.FlushBlocks = UfsFlushBlocks;
 
-  DevicePath = AllocateZeroPool (sizeof (TB710FU_UFS_NODE) + 4);
+  DevicePath = AllocateZeroPool (sizeof (UFS_DEVICE_PATH) + 4);
   if (DevicePath != NULL) {
-    Node          = (TB710FU_UFS_NODE *)DevicePath;
-    Node->Type    = 0x03;
-    Node->SubType = 0x11;   // UFS
-    WriteUnaligned16 ((UINT16 *)&Node->Length[0], (UINT16)(sizeof (TB710FU_UFS_NODE) + 4));
-    Node->Lun     = 0;
-    DevicePath[sizeof (TB710FU_UFS_NODE)]     = 0x7F;
-    DevicePath[sizeof (TB710FU_UFS_NODE) + 1] = 0xFF;
-    DevicePath[sizeof (TB710FU_UFS_NODE) + 2] = 0x04;
-    DevicePath[sizeof (TB710FU_UFS_NODE) + 3] = 0x00;
+    Node          = (UFS_DEVICE_PATH *)DevicePath;
+    Node->Header.Type    = MESSAGING_DEVICE_PATH;
+    Node->Header.SubType = MSG_UFS_DP;
+    WriteUnaligned16 ((UINT16 *)&Node->Header.Length[0], (UINT16)sizeof (UFS_DEVICE_PATH));
+    Node->Pun = 0;
+    Node->Lun = 0;
+    DevicePath[sizeof (UFS_DEVICE_PATH)]     = 0x7F;
+    DevicePath[sizeof (UFS_DEVICE_PATH) + 1] = 0xFF;
+    DevicePath[sizeof (UFS_DEVICE_PATH) + 2] = 0x04;
+    DevicePath[sizeof (UFS_DEVICE_PATH) + 3] = 0x00;
   }
 
   Status = gBS->InstallMultipleProtocolInterfaces (

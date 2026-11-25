@@ -22,6 +22,7 @@
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
+#include <Library/DxeServicesTableLib.h>
 #include <Library/FrameBufferBltLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/MemoryMapLib.h>
@@ -126,7 +127,7 @@ GopBlt (
 }
 
 /**
-  确认帧缓冲确实映射：读首像素与末像素，全 0/全 1 视为未点亮。
+  确认帧缓冲确实映射：先查 GCD，再读首像素与末像素，全 0/全 1 视为未点亮。
 **/
 STATIC
 BOOLEAN
@@ -135,8 +136,23 @@ LooksMapped (
   IN UINTN  Size
   )
 {
-  UINT32 First;
-  UINT32 Last;
+  EFI_STATUS                       Status;
+  EFI_GCD_MEMORY_SPACE_DESCRIPTOR  Descriptor;
+  UINT32                           First;
+  UINT32                           Last;
+
+  if (Size < sizeof (UINT32)) {
+    return FALSE;
+  }
+
+  //
+  // 先确认这段地址在 GCD 中确实存在。直接解引用未映射的
+  // Display_Reserved 会在 UEFI 里触发同步异常，而不是返回 FALSE。
+  //
+  Status = gDS->GetMemorySpaceDescriptor (Base, &Descriptor);
+  if (EFI_ERROR (Status) || (Descriptor.GcdMemoryType == EfiGcdMemoryTypeNonExistent)) {
+    return FALSE;
+  }
 
   First = *(volatile UINT32 *)(UINTN)Base;
   Last  = *(volatile UINT32 *)(UINTN)(Base + Size - sizeof (UINT32));

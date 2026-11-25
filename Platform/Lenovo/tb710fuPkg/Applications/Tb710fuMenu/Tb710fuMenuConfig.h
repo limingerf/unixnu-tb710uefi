@@ -29,6 +29,7 @@ typedef enum {
 } TB710FU_MENU_ACTION;
 
 typedef struct {
+  CHAR8               Id[32];
   CHAR16              Title[64];
   CHAR16              Sub[96];
   TB710FU_MENU_ACTION Action;

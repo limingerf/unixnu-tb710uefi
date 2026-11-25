@@ -40,12 +40,18 @@ InitializeTb710fuSlot (
   DEBUG ((DEBUG_INFO, "Tb710fuSlot: 固件标记 %a\n", mTb710fuFirmwareSignature));
 
   if (!EFI_ERROR (Tb710fuSlotQuery (&Info, NULL, NULL, NULL))) {
-    Other = (Info.ActiveSlot == TB710FU_SLOT_A) ? TB710FU_SLOT_B : TB710FU_SLOT_A;
+    if (Info.ActiveSlot == TB710FU_SLOT_A) {
+      Other = TB710FU_SLOT_B;
+    } else if (Info.ActiveSlot == TB710FU_SLOT_B) {
+      Other = TB710FU_SLOT_A;
+    } else {
+      Other = TB710FU_SLOT_UNKNOWN;
+    }
     DEBUG ((
       DEBUG_INFO,
       "Tb710fuSlot: 活动槽 %a，另一槽 %a，A/B 分区 %u 个\n",
-      (Info.ActiveSlot == TB710FU_SLOT_A) ? "A" : "B",
-      (Other == TB710FU_SLOT_A) ? "A" : "B",
+      (Info.ActiveSlot == TB710FU_SLOT_A) ? "A" : ((Info.ActiveSlot == TB710FU_SLOT_B) ? "B" : "未知"),
+      (Other == TB710FU_SLOT_A) ? "A" : ((Other == TB710FU_SLOT_B) ? "B" : "未知"),
       Info.AbPartitionCount
       ));
   } else {

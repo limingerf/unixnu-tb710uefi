@@ -46,9 +46,16 @@ dd if="$PART" bs=1048576 count=8 2>/dev/null | grep -aq "$MARKER" && SIG=1
 
 echo "- 当前槽位 $CUR，UEFI 槽 $UEFI"
 if "$BOOTCTL" set-active-boot-slot "$TARGET"; then
-  log "action: set-active-boot-slot $TARGET 成功"
-  echo "- 已指向 UEFI 槽，重启即进入菜单"
-  echo "- 日志：$LOG"
+  CHK=$("$BOOTCTL" get-current-slot 2>/dev/null)
+  if [ "$CHK" = "$TARGET" ]; then
+    log "action: set-active-boot-slot $TARGET 成功"
+    echo "- 已指向 UEFI 槽，重启即进入菜单"
+    echo "- 日志：$LOG"
+  else
+    log "action: 写入后回读 '$CHK'，预期 $TARGET"
+    echo "! 写入后回读为 '$CHK'，与预期不符（HAL 可能不支持）"
+    exit 1
+  fi
 else
   log "action: set-active-boot-slot $TARGET 失败"
   echo "! 切换失败，未改变现有槽位"

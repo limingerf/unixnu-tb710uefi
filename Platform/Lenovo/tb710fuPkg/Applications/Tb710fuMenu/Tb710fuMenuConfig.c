@@ -19,6 +19,19 @@
 #define CONFIG_PATH   L"\\EFI\\UniXNU\\unixnu.toml"
 #define CONFIG_MAX    8192
 
+STATIC CONST CHAR8  *mDefaultId[] = {
+  "boot",
+  "android",
+  "fastbootd",
+  "fastboot",
+  "recovery",
+  "edl",
+  "slot",
+  "diag",
+  "reboot",
+  "shutdown",
+};
+
 STATIC CONST CHAR16  *mDefaultTitle[] = {
   L"启动系统",
   L"启动安卓",
@@ -143,19 +156,70 @@ typedef struct {
 
 STATIC
 VOID
+CopyAsciiField (
+  OUT CHAR8        *Dst,
+  IN  UINTN        DstSize,
+  IN  CONST CHAR8  *Src
+  )
+{
+  UINTN  Len;
+
+  if (DstSize == 0) {
+    return;
+  }
+  Len = AsciiStrLen (Src);
+  if (Len >= DstSize) {
+    Len = DstSize - 1;
+  }
+  CopyMem (Dst, Src, Len);
+  Dst[Len] = '\0';
+}
+
+STATIC
+VOID
+StripComment (
+  IN OUT CHAR8  *Text
+  )
+{
+  BOOLEAN  InQuote;
+  BOOLEAN  Escape;
+
+  InQuote = FALSE;
+  Escape  = FALSE;
+  while (*Text != '\0') {
+    if (Escape) {
+      Escape = FALSE;
+    } else if (InQuote && (*Text == '\\')) {
+      Escape = TRUE;
+    } else if (*Text == '"') {
+      InQuote = !InQuote;
+    } else if (!InQuote && (*Text == '#')) {
+      *Text = '\0';
+      return;
+    }
+    Text++;
+  }
+}
+
+STATIC
+VOID
 Trim (
   IN OUT CHAR8  *Text
   )
 {
   CHAR8  *Start;
   CHAR8  *End;
+  UINTN  Index;
 
   Start = Text;
   while ((*Start == ' ') || (*Start == '\t')) {
     Start++;
   }
   if (Start != Text) {
-    CopyMem (Text, Start, AsciiStrLen (Start) + 1);
+    for (Index = 0; Start[Index] != '\0'; Index++) {
+      Text[Index] = Start[Index];
+    }
+    Text[Index] = '\0';
   }
   End = Text + AsciiStrLen (Text);
   while ((End > Text) && ((End[-1] == ' ') || (End[-1] == '\t') || (End[-1] == '\r'))) {
@@ -171,11 +235,14 @@ Unquote (
   )
 {
   UINTN  Len;
+  UINTN  Index;
 
   Len = AsciiStrLen (Text);
   if ((Len >= 2) && (Text[0] == '"') && (Text[Len - 1] == '"')) {
-    Text[Len - 1] = '\0';
-    CopyMem (Text, Text + 1, Len - 1);
+    for (Index = 1; Index < Len - 1; Index++) {
+      Text[Index - 1] = Text[Index];
+    }
+    Text[Len - 2] = '\0';
   }
 }
 
@@ -204,6 +271,7 @@ FlushEntry (
 
   Item         = &Config->Items[Config->Count];
   Item->Action = (TB710FU_MENU_ACTION)Action;
+  CopyAsciiField (Item->Id, sizeof (Item->Id), State->Id);
   if ((State->Title[0] != '\0') && IsAscii (State->Title)) {
     CopyAscii (State->Title, Item->Title, ARRAY_SIZE (Item->Title));
   } else {
@@ -294,7 +362,21 @@ Tb710fuMenuLoadConfig (
     }
 
     Size = (UINTN)Info->FileSize;
-    Status = File->Read (File, &Size, Buffer);
+    {
+      UINTN  Total;
+      UINTN  Chunk;
+
+      Total = 0;
+      while (Total < Size) {
+        Chunk  = Size - Total;
+        Status = File->Read (File, &Chunk, Buffer + Total);
+        if (EFI_ERROR (Status) || (Chunk == 0)) {
+          break;
+        }
+        Total += Chunk;
+      }
+      Size = Total;
+    }
     FreePool (Info);
     File->Close (File);
     Root->Close (Root);
@@ -328,6 +410,7 @@ Tb710fuMenuLoadConfig (
       Next = NULL;
     }
 
+    StripComment (Line);
     Trim (Line);
     if ((Line[0] == '\0') || (Line[0] == '#')) {
       Line = Next;
@@ -372,33 +455,42 @@ Tb710fuMenuLoadConfig (
     }
     *Eq = '\0';
     Trim (Line);
-    CopyMem (Key, Line, MIN (AsciiStrLen (Line) + 1, sizeof (Key)));
+    CopyAsciiField (Key, sizeof (Key), Line);
     Trim (Eq + 1);
-    CopyMem (Value, Eq + 1, MIN (AsciiStrLen (Eq + 1) + 1, sizeof (Value)));
+    CopyAsciiField (Value, sizeof (Value), Eq + 1);
     Unquote (Value);
 
     if (InBoot) {
       if (AsciiStrCmp (Key, "timeout") == 0) {
+        UINT64  Parsed;
+
+        Parsed = AsciiStrDecimalToUint64 ((Value[0] == '-') ? Value + 1 : Value);
         if (Value[0] == '-') {
-          Config->Timeout = -(INT32)AsciiStrDecimalToUint64 (Value + 1);
+          if (Parsed > 0x7FFFFFFFULL) {
+            Parsed = 0x7FFFFFFFULL;
+          }
+          Config->Timeout = -(INT32)Parsed;
         } else {
-          Config->Timeout = (INT32)AsciiStrDecimalToUint64 (Value);
+          if (Parsed > 0x7FFFFFFFULL) {
+            Parsed = 0x7FFFFFFFULL;
+          }
+          Config->Timeout = (INT32)Parsed;
         }
         Config->HasTimeout = TRUE;
       } else if (AsciiStrCmp (Key, "default") == 0) {
-        CopyMem (Config->DefaultId, Value, MIN (AsciiStrLen (Value) + 1, sizeof (Config->DefaultId)));
+        CopyAsciiField (Config->DefaultId, sizeof (Config->DefaultId), Value);
       }
     } else if (Entry.InEntry) {
       if (AsciiStrCmp (Key, "id") == 0) {
-        CopyMem (Entry.Id, Value, MIN (AsciiStrLen (Value) + 1, sizeof (Entry.Id)));
+        CopyAsciiField (Entry.Id, sizeof (Entry.Id), Value);
       } else if (AsciiStrCmp (Key, "title") == 0) {
-        CopyMem (Entry.Title, Value, MIN (AsciiStrLen (Value) + 1, sizeof (Entry.Title)));
+        CopyAsciiField (Entry.Title, sizeof (Entry.Title), Value);
       } else if (AsciiStrCmp (Key, "type") == 0) {
-        CopyMem (Entry.Type, Value, MIN (AsciiStrLen (Value) + 1, sizeof (Entry.Type)));
+        CopyAsciiField (Entry.Type, sizeof (Entry.Type), Value);
       } else if (AsciiStrCmp (Key, "action") == 0) {
-        CopyMem (Entry.Action, Value, MIN (AsciiStrLen (Value) + 1, sizeof (Entry.Action)));
+        CopyAsciiField (Entry.Action, sizeof (Entry.Action), Value);
       } else if (AsciiStrCmp (Key, "path") == 0) {
-        CopyMem (Entry.Path, Value, MIN (AsciiStrLen (Value) + 1, sizeof (Entry.Path)));
+        CopyAsciiField (Entry.Path, sizeof (Entry.Path), Value);
       } else if (AsciiStrCmp (Key, "enabled") == 0) {
         Entry.Enabled = (AsciiStrCmp (Value, "false") != 0) && (AsciiStrCmp (Value, "0") != 0);
       }
@@ -422,6 +514,7 @@ Tb710fuMenuDefaultItems (
   UINTN  Index;
 
   for (Index = 0; Index < 10; Index++) {
+    CopyAsciiField (Items[Index].Id, sizeof (Items[Index].Id), mDefaultId[Index]);
     UnicodeSPrint (Items[Index].Title, sizeof (Items[Index].Title), L"%s", mDefaultTitle[Index]);
     UnicodeSPrint (Items[Index].Sub, sizeof (Items[Index].Sub), L"%s", mDefaultSub[Index]);
     Items[Index].Action = (TB710FU_MENU_ACTION)Index;

@@ -14,7 +14,7 @@
     - USB 设备协议同一时刻只服务一个客户端。若基座已启动 USB 大容量存储
       客户端，本驱动的 Start 会失败并记录日志；此时可用菜单里的
       “USB 串口”项重试，或把 PcdUsbCdcPreferOverMsd 设为 1 让本驱动先占位。
-    - 端点号按设备协议约定：批量 IN = 1，批量 OUT = 2（与 CDC 描述符一致）。
+    - 端点号按设备协议约定：批量 IN = 3，批量 OUT = 2（与 CDC 描述符一致）。
 
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
@@ -37,10 +37,11 @@
 
 #include "Tb710fuBoard.h"
 
-#define CDC_EP_IN       1
+#define CDC_EP_IN       3
 #define CDC_EP_OUT      2
 #define CDC_RX_RING     4096
 #define CDC_TX_CHUNK    512
+#define CDC_TX_TIMEOUT  100000
 
 #pragma pack(1)
 
@@ -84,6 +85,7 @@ typedef struct {
 //
 typedef struct {
   USB_CONFIG_DESCRIPTOR              Config;
+  USB_INTERFACE_ASSOCIATION_DESCRIPTOR Iad;
   USB_INTERFACE_DESCRIPTOR           CommInterface;
   CDC_HEADER_FUNCTIONAL              HeaderFunc;
   CDC_CALL_MANAGEMENT_FUNCTIONAL     CallMgmt;
@@ -137,11 +139,12 @@ STATIC USB_DEVICE_DESCRIPTOR mDeviceDescriptor = {
 };
 
 //
-// CDC-ACM 描述符集（67 字节），顺序必须与规范一致。
+// CDC-ACM 描述符集（75 字节），顺序必须与规范一致。
 // 端点地址在 FixupDescriptors 里再校正一次，避免静态初值写错。
 //
 STATIC TB710FU_CDC_CONFIG mConfig = {
   { 9, USB_DESC_TYPE_CONFIG_VALUE, sizeof (TB710FU_CDC_CONFIG), 2, 1, 0, 0x80, 250 },
+  { 8, 0x0B, 0, 2, USB_CLASS_CDC_VALUE, 0x02, 0x01, 0 },
   { 9, USB_DESC_TYPE_INTERFACE_VALUE, 0, 0, 1, USB_CLASS_CDC_VALUE, 0x02, 0x01, 0 },
   { 5, USB_DESC_TYPE_CS_IFACE_VALUE, 0x00, 0x0110, 1 },
   { 5, USB_DESC_TYPE_CS_IFACE_VALUE, 0x01, 0x00, 1 },
@@ -156,6 +159,7 @@ STATIC TB710FU_CDC_CONFIG mConfig = {
 STATIC UINT8   mRxRing[CDC_RX_RING];
 STATIC UINTN   mRxHead;
 STATIC UINTN   mRxTail;
+STATIC volatile BOOLEAN mTxBusy;
 
 /**
   USB 设备协议收到主机数据时回调。
@@ -195,7 +199,9 @@ UsbTxCallback (
   IN UINT8  EndpointIndex
   )
 {
-  // 无阻塞发送需要等待，这里只做统计
+  // 当前只有一个待发送块；不再依赖具体端点编号，避免不同设备栈索引差异。
+  (VOID)EndpointIndex;
+  mTxBusy = FALSE;
 }
 
 STATIC
@@ -207,6 +213,7 @@ SerialReset (
 {
   mRxHead = 0;
   mRxTail = 0;
+  mTxBusy = FALSE;
   return EFI_SUCCESS;
 }
 
@@ -269,9 +276,10 @@ SerialWrite (
   IN     VOID                   *Buffer
   )
 {
-  EFI_STATUS Status;
-  UINTN      Offset;
-  UINTN      Total;
+  EFI_STATUS  Status;
+  UINTN       Offset;
+  UINTN       Total;
+  UINTN       Wait;
 
   if (BufferSize == NULL) {
     return EFI_INVALID_PARAMETER;
@@ -287,12 +295,30 @@ SerialWrite (
 
   for (Offset = 0; Offset < Total; Offset += CDC_TX_CHUNK) {
     UINTN Chunk = MIN (CDC_TX_CHUNK, Total - Offset);
-    Status = mUsbDevice->Send (3, Chunk, (UINT8 *)Buffer + Offset);   // 批量 IN 端点号 3
+
+    if (mTxBusy) {
+      return EFI_DEVICE_ERROR;
+    }
+    mTxBusy = TRUE;
+    Status  = mUsbDevice->Send (CDC_EP_IN, Chunk, (UINT8 *)Buffer + Offset);
     if (EFI_ERROR (Status)) {
+      mTxBusy = FALSE;
+      *BufferSize = Offset;
       return Status;
+    }
+
+    // UsbDevice 协议要求等 TxCallback 后才能再次 Send，不能连续排队。
+    for (Wait = 0; (Wait < CDC_TX_TIMEOUT) && mTxBusy; Wait++) {
+      gBS->Stall (10);
+    }
+    if (mTxBusy) {
+      mTxBusy = FALSE;
+      *BufferSize = Offset;
+      return EFI_TIMEOUT;
     }
   }
 
+  *BufferSize = Total;
   return EFI_SUCCESS;
 }
 
@@ -407,8 +433,9 @@ InitializeTb710fuCdc (
 
   Status = StartCdc ();
   if (EFI_ERROR (Status)) {
-    // 占用冲突等情况下仍安装协议，读写时返回错误，便于菜单显示“串口不可用”
-    mStarted = FALSE;
+    // 启动失败就不安装 SerialIo，避免上层把“协议存在”误判成“串口可用”。
+    DEBUG ((DEBUG_WARN, "Tb710fuCdc: CDC 启动失败 (%r)，不安装 SerialIo\n", Status));
+    return Status;
   }
 
   DevicePath = NULL;
@@ -421,6 +448,8 @@ InitializeTb710fuCdc (
                   );
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "Tb710fuCdc: 安装 SerialIo 失败 (%r)\n", Status));
+    mStarted = FALSE;
+    return Status;
   }
 
   return EFI_SUCCESS;

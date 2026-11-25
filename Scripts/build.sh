@@ -18,10 +18,17 @@ BUILD_TYPE=${BUILD_TYPE:-DEBUG}
 JOBS=${JOBS:-$(nproc)}
 
 [ -d "$MU_ROOT/Mu_Basecore" ] || { echo "找不到 Mu-Silicium 源码树：$MU_ROOT" >&2; exit 1; }
+[ -d "$MU_ROOT/Binaries/tb710fu" ] || { echo "找不到厂商二进制目录：$MU_ROOT/Binaries/tb710fu" >&2; exit 1; }
 [ -x "$LLVM_BIN/clang" ]      || { echo "找不到 clang：$LLVM_BIN" >&2; exit 1; }
 
 # 把本仓库的包挂进 Mu 的 Platforms/Lenovo 下（Mu 的 DSC 用相对路径引用）
 PKG_LINK="$MU_ROOT/Platforms/Lenovo/tb710fuPkg"
+if [ -L "$PKG_LINK" ]; then
+  CURRENT_LINK=$(readlink "$PKG_LINK" 2>/dev/null || true)
+  if [ "$CURRENT_LINK" != "$REPO_ROOT/Platform/Lenovo/tb710fuPkg" ]; then
+    rm -f "$PKG_LINK"
+  fi
+fi
 if [ ! -e "$PKG_LINK" ]; then
   mkdir -p "$MU_ROOT/Platforms/Lenovo"
   ln -s "$REPO_ROOT/Platform/Lenovo/tb710fuPkg" "$PKG_LINK"

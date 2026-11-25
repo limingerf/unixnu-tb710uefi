@@ -24,6 +24,7 @@
   BaseLib
   BaseMemoryLib
   DebugLib
+  DxeServicesTableLib
   FrameBufferBltLib
   MemoryAllocationLib
   MemoryMapLib

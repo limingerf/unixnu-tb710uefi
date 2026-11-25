@@ -482,7 +482,11 @@ Tb710fuSlotDetectUefiSlot (
                                    sizeof (Buffer), Buffer))) {
         continue;
       }
-      if (((Buffer[0] == 'M') && (Buffer[1] == 'Z')) || (CompareMem (Buffer + 40, "_FVH", 4) == 0)) {
+      //
+      // 只认 FV 头里的 _FVH（FV 基址偏移 0x28）。
+      // 不能只看 MZ：Android 内核的 EFI stub 也是 PE，两个槽都会被误判成 UEFI。
+      //
+      if (CompareMem (Buffer + 40, "_FVH", 4) == 0) {
         Found |= (Slot == TB710FU_SLOT_A) ? 0x1 : 0x2;
       }
     }
@@ -553,12 +557,23 @@ Tb710fuBootSlotWriteBcb (
         EFI_ERROR (ReadEntries (DiskIo, BlockIo, &Header, &Entries, &EntriesSize))) {
       continue;
     }
+    if (!IsGptHeaderCrcValid (&Header) ||
+        !IsEntriesCrcValid (&Header, Entries, EntriesSize)) {
+      FreePool (Entries);
+      continue;
+    }
     for (EntryIndex = 0; EntryIndex < Header.NumberOfPartitionEntries; EntryIndex++) {
       if (IsZeroGuid (&Entries[EntryIndex].PartitionTypeGUID)) {
         continue;
       }
       PartitionNameToAscii (Entries[EntryIndex].PartitionName, NameAscii, sizeof (NameAscii));
       if (AsciiStrCmp (NameAscii, "misc") == 0) {
+        if ((Entries[EntryIndex].EndingLBA < Entries[EntryIndex].StartingLBA) ||
+            ((Entries[EntryIndex].EndingLBA - Entries[EntryIndex].StartingLBA + 1) < 8))
+        {
+          // BCB 需要 4096 字节，即 8 个 512 字节 LBA。
+          continue;
+        }
         StartLba = Entries[EntryIndex].StartingLBA;
         Found    = TRUE;
         break;
@@ -585,7 +600,7 @@ Tb710fuBootSlotWriteBcb (
       }
       Status = GptWriteBytes (DiskIo, BlockIo, MultU64x32 (StartLba, GPT_LBA_BYTES), 4096, Buffer);
       if (!EFI_ERROR (Status) && (BlockIo->FlushBlocks != NULL)) {
-        BlockIo->FlushBlocks (BlockIo);
+        Status = BlockIo->FlushBlocks (BlockIo);
       }
     }
     FreePool (Buffer);
@@ -672,7 +687,52 @@ Tb710fuSlotQuery (
 }
 
 /**
+  回读并校验刚写入的 GPT 头，确认 CRC 与分区项 CRC 一致。
+**/
+STATIC
+EFI_STATUS
+VerifyGptCopy (
+  IN EFI_DISK_IO_PROTOCOL       *DiskIo,
+  IN EFI_BLOCK_IO_PROTOCOL      *BlockIo,
+  IN EFI_PARTITION_TABLE_HEADER *Expected
+  )
+{
+  EFI_STATUS              Status;
+  EFI_PARTITION_TABLE_HEADER  Header;
+  EFI_PARTITION_ENTRY     *Entries;
+  UINTN                   EntriesSize;
+
+  if (EFI_ERROR (ReadGptHeader (DiskIo, BlockIo, Expected->MyLBA, &Header))) {
+    return EFI_DEVICE_ERROR;
+  }
+  if (!IsGptHeaderCrcValid (&Header)) {
+    return EFI_DEVICE_ERROR;
+  }
+  if ((Header.MyLBA != Expected->MyLBA) ||
+      (Header.PartitionEntryLBA != Expected->PartitionEntryLBA) ||
+      (Header.PartitionEntryArrayCRC32 != Expected->PartitionEntryArrayCRC32))
+  {
+    return EFI_DEVICE_ERROR;
+  }
+
+  // 头 CRC 正确不代表分区项写成功：再回读分区项并校验数组 CRC。
+  Status = ReadEntries (DiskIo, BlockIo, &Header, &Entries, &EntriesSize);
+  if (EFI_ERROR (Status)) {
+    return EFI_DEVICE_ERROR;
+  }
+  if (!IsEntriesCrcValid (&Header, Entries, EntriesSize)) {
+    FreePool (Entries);
+    return EFI_DEVICE_ERROR;
+  }
+  FreePool (Entries);
+
+  return EFI_SUCCESS;
+}
+
+/**
   写回一份 GPT：分区项 + 头（主/备各一次）。
+
+  先写备份副本，再写主副本：任一步掉电时，至少保留一份完整 GPT。
 **/
 STATIC
 EFI_STATUS
@@ -690,19 +750,14 @@ CommitGpt (
 
   EntriesCrc = CalculateCrc32 (Entries, EntriesSize);
 
-  // 1. 分区项：主表位置
-  Status = GptWriteBytes (
-                     DiskIo,
-                     BlockIo,
-                     MultU64x32 (Primary->PartitionEntryLBA, GPT_LBA_BYTES),
-                     EntriesSize,
-                     Entries
-                     );
-  if (EFI_ERROR (Status)) {
-    return Status;
-  }
+  Backup->PartitionEntryArrayCRC32  = EntriesCrc;
+  Backup->Header.CRC32              = 0;
+  Backup->Header.CRC32              = CalculateCrc32 (Backup, Backup->Header.HeaderSize);
+  Primary->PartitionEntryArrayCRC32 = EntriesCrc;
+  Primary->Header.CRC32             = 0;
+  Primary->Header.CRC32             = CalculateCrc32 (Primary, Primary->Header.HeaderSize);
 
-  // 2. 分区项：备份表位置
+  // 1. 备份分区项
   Status = GptWriteBytes (
                      DiskIo,
                      BlockIo,
@@ -714,25 +769,7 @@ CommitGpt (
     return Status;
   }
 
-  // 3. 主头
-  Primary->PartitionEntryArrayCRC32 = EntriesCrc;
-  Primary->Header.CRC32       = 0;
-  Primary->Header.CRC32       = CalculateCrc32 (Primary, Primary->Header.HeaderSize);
-  Status = GptWriteBytes (
-                     DiskIo,
-                     BlockIo,
-                     MultU64x32 (Primary->MyLBA, GPT_LBA_BYTES),
-                     Primary->Header.HeaderSize,
-                     Primary
-                     );
-  if (EFI_ERROR (Status)) {
-    return Status;
-  }
-
-  // 4. 备份头
-  Backup->PartitionEntryArrayCRC32 = EntriesCrc;
-  Backup->Header.CRC32       = 0;
-  Backup->Header.CRC32       = CalculateCrc32 (Backup, Backup->Header.HeaderSize);
+  // 2. 备份头
   Status = GptWriteBytes (
                      DiskIo,
                      BlockIo,
@@ -744,8 +781,42 @@ CommitGpt (
     return Status;
   }
 
-  Status = BlockIo->FlushBlocks (BlockIo);
-  return Status;
+  // 3. 主分区项
+  Status = GptWriteBytes (
+                     DiskIo,
+                     BlockIo,
+                     MultU64x32 (Primary->PartitionEntryLBA, GPT_LBA_BYTES),
+                     EntriesSize,
+                     Entries
+                     );
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  // 4. 主头
+  Status = GptWriteBytes (
+                     DiskIo,
+                     BlockIo,
+                     MultU64x32 (Primary->MyLBA, GPT_LBA_BYTES),
+                     Primary->Header.HeaderSize,
+                     Primary
+                     );
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  if ((BlockIo->FlushBlocks != NULL) && EFI_ERROR (BlockIo->FlushBlocks (BlockIo))) {
+    return EFI_DEVICE_ERROR;
+  }
+
+  if (EFI_ERROR (VerifyGptCopy (DiskIo, BlockIo, Primary)) ||
+      EFI_ERROR (VerifyGptCopy (DiskIo, BlockIo, Backup)))
+  {
+    DEBUG ((DEBUG_ERROR, "Tb710fuBootSlot: GPT 写后回读校验失败\n"));
+    return EFI_DEVICE_ERROR;
+  }
+
+  return EFI_SUCCESS;
 }
 
 EFI_STATUS

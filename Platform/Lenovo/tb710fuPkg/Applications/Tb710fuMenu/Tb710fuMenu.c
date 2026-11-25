@@ -92,11 +92,15 @@ STATIC TB710FU_PANEL_POWER_PROTOCOL *mPanelPower;
 STATIC EFI_SERIAL_IO_PROTOCOL  *mSerial;
 
 STATIC UINTN    mSelected;
+STATIC UINTN    mDefaultIndex;
+STATIC TB710FU_MENU_ACTION mDefaultAction;
 STATIC UINT8    mSerialLine[64];
 STATIC UINTN    mSerialLineLen;
+STATIC EFI_EVENT mSerialTimer;
 
 STATIC VOID SerialPrint (IN CHAR8 *Text);
 STATIC VOID DoCdcTest (VOID);
+STATIC EFI_STATUS DoSlotSwitch (VOID);
 
 STATIC
 UINT32
@@ -652,6 +656,42 @@ DrawRightPanel (
 }
 
 STATIC
+UINT32
+TimeoutLeft (
+  IN UINT32  ElapsedMs,
+  IN UINT32  TimeoutMs
+  )
+{
+  if (TimeoutMs == 0) {
+    return 0xFFFFFFFF;
+  }
+  if (ElapsedMs >= TimeoutMs) {
+    return 0;
+  }
+  return (TimeoutMs - ElapsedMs + 999) / 1000;
+}
+
+STATIC
+UINTN
+ResolveDefaultIndex (
+  VOID
+  )
+{
+  UINTN  Index;
+
+  if (mMenuConfig.DefaultId[0] != '\0') {
+    for (Index = 0; Index < mItemCount; Index++) {
+      if (AsciiStrCmp (mItems[Index].Id, mMenuConfig.DefaultId) == 0) {
+        return Index;
+      }
+    }
+    DEBUG ((DEBUG_WARN, "Tb710fuMenu: default=%a 没有匹配项，回退第一项\n",
+            mMenuConfig.DefaultId));
+  }
+  return 0;
+}
+
+STATIC
 VOID
 DrawFooter (
   IN UINT32 SecondsLeft
@@ -665,7 +705,13 @@ DrawFooter (
   DrawText (L"音量上/下：移动选择　电源键：确认　触屏：点选", LAYOUT_MARGIN, mHeight - 62, COLOR_DIM, FONT_BODY);
 
   if (SecondsLeft != 0xFFFFFFFF) {
-    UnicodeSPrint (Buffer, sizeof (Buffer), L"%d 秒后自动进入安卓", SecondsLeft);
+    if (mDefaultAction == ACTION_PERMANENT) {
+      UnicodeSPrint (Buffer, sizeof (Buffer), L"%d 秒后自动进入安卓", SecondsLeft);
+    } else if (mDefaultAction == ACTION_BOOT) {
+      UnicodeSPrint (Buffer, sizeof (Buffer), L"%d 秒后自动启动系统", SecondsLeft);
+    } else {
+      UnicodeSPrint (Buffer, sizeof (Buffer), L"%d 秒后自动执行", SecondsLeft);
+    }
     DrawTextRight (Buffer, mWidth - LAYOUT_MARGIN, mHeight - 62, COLOR_WARN, FONT_BODY);
   } else {
     DrawTextRight (L"已暂停自动启动", mWidth - LAYOUT_MARGIN, mHeight - 62, COLOR_DIM, FONT_BODY);
@@ -726,6 +772,10 @@ DrawToast (
   UINT32 W;
   UINT32 X;
   UINT32 Y;
+
+  if (mFb == NULL) {
+    return;
+  }
 
   W = TextWidth (Text, FONT_TITLE) + 120;
   X = (mWidth - W) / 2;
@@ -868,28 +918,53 @@ ShowSlotInfo (
 }
 
 /**
-  切到另一槽并立即重启：本固件是“菜单常驻”的一方，安卓开机后由模块把活动槽切回，
-  因此这里只做普通的永久切槽，不做任何一次性状态。
-**/
-/**
-  确保活动槽为 A；失败返回 FALSE。
+  以 boot 分区内容判定固件槽，返回安卓所在的另一槽。
+  不再用 GPT 活动槽猜目标：正常部署时活动槽可能已经是安卓槽。
 **/
 STATIC
 BOOLEAN
-EnsureSlotA (
+GetAndroidSlot (
+  OUT UINT8  *AndroidSlot
+  )
+{
+  UINT8  UefiSlot;
+
+  if (AndroidSlot == NULL) {
+    return FALSE;
+  }
+  *AndroidSlot = TB710FU_SLOT_UNKNOWN;
+
+  if (EFI_ERROR (Tb710fuSlotDetectUefiSlot (&UefiSlot))) {
+    return FALSE;
+  }
+  *AndroidSlot = (UefiSlot == TB710FU_SLOT_A) ? TB710FU_SLOT_B : TB710FU_SLOT_A;
+  return TRUE;
+}
+
+/**
+  校验 A 槽确实是安卓槽。fastbootd/recovery 只能落到 A 槽，
+  若固件在 A 槽或 boot 分区无法判定，必须中止。
+**/
+STATIC
+BOOLEAN
+CheckAndroidSlotA (
   VOID
   )
 {
-  TB710FU_SLOT_APPLY_RESULT  Result;
+  UINT8  AndroidSlot;
 
   if (!mSlotOk) {
     DrawToast (L"未找到 A/B 分区表，无法切到 A 槽", COLOR_DANGER);
     gBS->Stall (2500000);
     return FALSE;
   }
-  ZeroMem (&Result, sizeof (Result));
-  if (EFI_ERROR (Tb710fuSlotSetActive (TB710FU_SLOT_A, FALSE, &Result))) {
-    DrawToast (L"切到 A 槽失败，GPT 未被修改", COLOR_DANGER);
+  if (!GetAndroidSlot (&AndroidSlot)) {
+    DrawToast (L"无法判定固件槽，已中止切槽", COLOR_DANGER);
+    gBS->Stall (2500000);
+    return FALSE;
+  }
+  if (AndroidSlot != TB710FU_SLOT_A) {
+    DrawToast (L"A 槽不是安卓槽，已中止切槽", COLOR_DANGER);
     gBS->Stall (2500000);
     return FALSE;
   }
@@ -897,61 +972,112 @@ EnsureSlotA (
 }
 
 STATIC
+EFI_STATUS
+SetSlotA (
+  VOID
+  )
+{
+  TB710FU_SLOT_APPLY_RESULT  Result;
+
+  ZeroMem (&Result, sizeof (Result));
+  if (EFI_ERROR (Tb710fuSlotSetActive (TB710FU_SLOT_A, FALSE, &Result))) {
+    DrawToast (L"切到 A 槽失败，GPT 未被修改", COLOR_DANGER);
+    gBS->Stall (2500000);
+    return EFI_DEVICE_ERROR;
+  }
+  return EFI_SUCCESS;
+}
+
+STATIC
 VOID
+ClearBcb (
+  VOID
+  )
+{
+  if (EFI_ERROR (Tb710fuBootSlotWriteBcb ("", NULL))) {
+    DEBUG ((DEBUG_ERROR, "Tb710fuMenu: 切槽失败后清除 BCB 也失败\n"));
+  }
+}
+
+STATIC
+EFI_STATUS
 BootToFastbootd (
   VOID
   )
 {
-  if (!EnsureSlotA ()) {
-    return;
+  EFI_STATUS  Status;
+
+  if (!CheckAndroidSlotA ()) {
+    return EFI_NOT_FOUND;
   }
-  if (EFI_ERROR (Tb710fuBootSlotWriteBcb ("boot-fastboot", NULL))) {
-    DrawToast (L"写入 misc BCB 失败", COLOR_DANGER);
+  // 先写 BCB，再改 GPT；BCB 失败时绝不留下半切换状态。
+  Status = Tb710fuBootSlotWriteBcb ("boot-fastboot", NULL);
+  if (EFI_ERROR (Status)) {
+    DrawToast (L"写入 misc BCB 失败，未切槽", COLOR_DANGER);
     gBS->Stall (2500000);
-    return;
+    return Status;
+  }
+  Status = SetSlotA ();
+  if (EFI_ERROR (Status)) {
+    ClearBcb ();
+    return Status;
   }
   DrawToast (L"重启进入 Fastbootd（A 槽）", COLOR_OK);
   gBS->Stall (1200000);
   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+  return EFI_SUCCESS;
 }
 
 STATIC
-VOID
+EFI_STATUS
 BootToBootloaderFastboot (
   VOID
   )
 {
-  if (EFI_ERROR (Tb710fuBootSlotWriteBcb ("bootonce-bootloader", NULL))) {
+  EFI_STATUS  Status;
+
+  Status = Tb710fuBootSlotWriteBcb ("bootonce-bootloader", NULL);
+  if (EFI_ERROR (Status)) {
     DrawToast (L"写入 misc BCB 失败", COLOR_DANGER);
     gBS->Stall (2500000);
-    return;
+    return Status;
   }
   DrawToast (L"重启进入引导器 Fastboot", COLOR_OK);
   gBS->Stall (1200000);
   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+  return EFI_SUCCESS;
 }
 
 STATIC
-VOID
+EFI_STATUS
 BootToRecoveryA (
   VOID
   )
 {
-  if (!EnsureSlotA ()) {
-    return;
+  EFI_STATUS  Status;
+
+  if (!CheckAndroidSlotA ()) {
+    return EFI_NOT_FOUND;
   }
-  if (EFI_ERROR (Tb710fuBootSlotWriteBcb ("boot-recovery", "recovery\n"))) {
-    DrawToast (L"写入 misc BCB 失败", COLOR_DANGER);
+  Status = Tb710fuBootSlotWriteBcb ("boot-recovery", "recovery\n");
+  if (EFI_ERROR (Status)) {
+    DrawToast (L"写入 misc BCB 失败，未切槽", COLOR_DANGER);
     gBS->Stall (2500000);
-    return;
+    return Status;
+  }
+  Status = SetSlotA ();
+  if (EFI_ERROR (Status)) {
+    ClearBcb ();
+    return Status;
   }
   DrawToast (L"重启进入 Recovery（A 槽）", COLOR_OK);
   gBS->Stall (1200000);
   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+  return EFI_SUCCESS;
 }
 
 STATIC
-VOID
+EFI_STATUS
 BootToEdl (
   VOID
   )
@@ -962,15 +1088,15 @@ BootToEdl (
   EFI_STATUS         Status;
 
   // APPS_DLOAD_MAGIC：与 LK reset_crashdump() 写 TZ_FORCE_DLOAD 的 magic 一致
+  ZeroMem (Parameters, sizeof (Parameters));
   Parameters[0] = 0x10;
-  Parameters[1] = 0;
   ZeroMem (Results, sizeof (Results));
 
   Status = gBS->LocateProtocol (&gQcomScmProtocolGuid, NULL, (VOID **)&Scm);
   if (EFI_ERROR (Status) || (Scm == NULL) || (Scm->ScmSipSysCall == NULL)) {
     DrawToast (L"SCM 协议不可用，无法强制进入 EDL", COLOR_DANGER);
     gBS->Stall (3000000);
-    return;
+    return EFI_NOT_FOUND;
   }
 
   DrawToast (L"正在通过 SCM 强制进入 EDL", COLOR_WARN);
@@ -983,26 +1109,19 @@ BootToEdl (
                    Results
                    );
   if (EFI_ERROR (Status)) {
-    STATIC CONST CHAR16  EdlString[] = L"EDL";
-
-    // 与 TWRP reboot edl / ABL RebootDevice(EMERGENCY_DLOAD) 一致：
-    // 交给 QCOM ResetRuntimeDxe 解释平台专用复位数据。
-    DrawToast (L"SCM 失败，尝试平台专用复位 EDL", COLOR_WARN);
-    gBS->Stall (1000000);
-    gRT->ResetSystem (
-          EfiResetPlatformSpecific,
-          EFI_SUCCESS,
-          StrSize (EdlString),
-          (VOID *)EdlString
-          );
-    DrawToast (L"平台复位未接受 EDL，留在菜单", COLOR_DANGER);
+    //
+    // 本固件链接 ArmPsciResetSystemLib：ResetPlatformSpecific() 直接 ResetCold()，
+    // 忽略 "EDL" 数据。这里不能假装平台复位可用，否则只会普通重启。
+    //
+    DrawToast (L"SCM 拒绝 EDL 请求，留在菜单", COLOR_DANGER);
     gBS->Stall (3000000);
-    return;
+    return Status;
   }
 
   DrawToast (L"EDL 已置位，重启进入 9008", COLOR_OK);
   gBS->Stall (1200000);
   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+  return EFI_SUCCESS;
 }
 
 /**
@@ -1015,19 +1134,19 @@ SerialDispatch (
   )
 {
   if ((AsciiStrCmp (Command, "help") == 0) || (AsciiStrCmp (Command, "?") == 0)) {
-    SerialPrint ("commands: fastbootd | fastboot | recovery | edl | diag | help\r\n");
+    SerialPrint ("commands: fastbootd | fastboot | recovery | edl | diag | slot | help\r\n");
   } else if (AsciiStrCmp (Command, "fastbootd") == 0) {
     SerialPrint ("switching slot A and writing boot-fastboot...\r\n");
-    BootToFastbootd ();
+    (VOID)BootToFastbootd ();
   } else if ((AsciiStrCmp (Command, "fastboot") == 0) || (AsciiStrCmp (Command, "bootloader") == 0)) {
     SerialPrint ("writing bootonce-bootloader...\r\n");
-    BootToBootloaderFastboot ();
+    (VOID)BootToBootloaderFastboot ();
   } else if (AsciiStrCmp (Command, "recovery") == 0) {
     SerialPrint ("switching slot A and writing boot-recovery...\r\n");
-    BootToRecoveryA ();
+    (VOID)BootToRecoveryA ();
   } else if ((AsciiStrCmp (Command, "edl") == 0) || (AsciiStrCmp (Command, "9008") == 0)) {
     SerialPrint ("entering EDL...\r\n");
-    BootToEdl ();
+    (VOID)BootToEdl ();
   } else if (AsciiStrCmp (Command, "diag") == 0) {
     DoCdcTest ();
   } else if (AsciiStrCmp (Command, "slot") == 0) {
@@ -1075,14 +1194,61 @@ SerialPoll (
   }
 }
 
+/**
+  菜单隐藏时不能直接 return 让 CDC 命令失效。
+  这里注册一个 10ms 周期定时事件，让 BDS 继续启动后串口仍能收命令。
+**/
+STATIC
+VOID
+EFIAPI
+SerialTimerNotify (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  SerialPoll ();
+}
+
+STATIC
+VOID
+StartSerialBackground (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+
+  if (mSerial == NULL) {
+    return;
+  }
+
+  Status = gBS->CreateEvent (
+                  EVT_TIMER | EVT_NOTIFY_SIGNAL,
+                  TPL_CALLBACK,
+                  SerialTimerNotify,
+                  NULL,
+                  &mSerialTimer
+                  );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_WARN, "Tb710fuMenu: CDC 后台事件创建失败 (%r)\n", Status));
+    return;
+  }
+
+  Status = gBS->SetTimer (mSerialTimer, TimerPeriodic, 100000);   // 10 ms
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_WARN, "Tb710fuMenu: CDC 后台定时器启动失败 (%r)\n", Status));
+    gBS->CloseEvent (mSerialTimer);
+    mSerialTimer = NULL;
+  }
+}
+
 STATIC
 EFI_STATUS
 DoSlotSwitch (
+  VOID
   )
 {
   EFI_STATUS                 Status;
   UINT8                      Target;
-  UINT8                      UefiSlot;
   TB710FU_SLOT_APPLY_RESULT  Result;
 
   if (!mSlotOk) {
@@ -1091,11 +1257,11 @@ DoSlotSwitch (
     return EFI_NOT_FOUND;
   }
 
-  // 以 boot 分区内容判定固件所在槽，安卓槽是另一侧；避免固件位于 A 槽时切回自己。
-  if (!EFI_ERROR (Tb710fuSlotDetectUefiSlot (&UefiSlot))) {
-    Target = (UefiSlot == TB710FU_SLOT_A) ? TB710FU_SLOT_B : TB710FU_SLOT_A;
-  } else {
-    Target = (mSlotInfo.ActiveSlot == TB710FU_SLOT_A) ? TB710FU_SLOT_B : TB710FU_SLOT_A;
+  // 以 boot 分区内容判定固件所在槽；检测失败时不再猜“另一槽”，避免切回自己。
+  if (!GetAndroidSlot (&Target)) {
+    DrawToast (L"无法判定固件槽，已中止切换", COLOR_DANGER);
+    gBS->Stall (2500000);
+    return EFI_NOT_FOUND;
   }
 
   ZeroMem (&Result, sizeof (Result));
@@ -1116,19 +1282,59 @@ DoSlotSwitch (
 }
 
 STATIC
+EFI_STATUS
+ExecuteAction (
+  IN TB710FU_MENU_ACTION  Action
+  )
+{
+  switch (Action) {
+    case ACTION_BOOT:
+      return EFI_SUCCESS;
+    case ACTION_PERMANENT:
+      return DoSlotSwitch ();
+    case ACTION_FASTBOOTD:
+      return BootToFastbootd ();
+    case ACTION_FASTBOOT:
+      return BootToBootloaderFastboot ();
+    case ACTION_RECOVERY:
+      return BootToRecoveryA ();
+    case ACTION_EDL:
+      return BootToEdl ();
+    case ACTION_ONESHOT:
+      ShowSlotInfo ();
+      return EFI_SUCCESS;
+    case ACTION_CDC:
+      DoCdcTest ();
+      return EFI_SUCCESS;
+    case ACTION_REBOOT:
+      gRT->ResetSystem (EfiResetWarm, EFI_SUCCESS, 0, NULL);
+      return EFI_SUCCESS;
+    case ACTION_SHUTDOWN:
+      gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
+      return EFI_SUCCESS;
+    default:
+      return EFI_UNSUPPORTED;
+  }
+}
+
+STATIC
 VOID
 SerialPrint (
   IN CHAR8  *Text
   )
 {
-  UINTN  Size;
+  UINTN       Size;
+  EFI_STATUS  Status;
 
   if ((mSerial == NULL) || (Text == NULL)) {
     return;
   }
   Size = AsciiStrLen (Text);
   if (Size != 0) {
-    mSerial->Write (mSerial, &Size, Text);
+    Status = mSerial->Write (mSerial, &Size, Text);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_WARN, "Tb710fuMenu: CDC 写失败 (%r)\n", Status));
+    }
   }
 }
 
@@ -1268,9 +1474,12 @@ UefiMain (
   BOOLEAN     YesSelected;
   CHAR16      Question[128];
 
+  gBS->LocateProtocol (&gEfiSerialIoProtocolGuid, NULL, (VOID **)&mSerial);
+
   Status = InitGraphics ();
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "Tb710fuMenu: 显示不可用 (%r)，直接放行启动\n", Status));
+    StartSerialBackground ();
     return EFI_SUCCESS;
   }
 
@@ -1278,7 +1487,6 @@ UefiMain (
   gBS->LocateProtocol (&gTb710fuTouchProtocolGuid, NULL, (VOID **)&mTouch);
   gBS->LocateProtocol (&gTb710fuBatteryProtocolGuid, NULL, (VOID **)&mBattery);
   gBS->LocateProtocol (&gTb710fuPanelPowerProtocolGuid, NULL, (VOID **)&mPanelPower);
-  gBS->LocateProtocol (&gEfiSerialIoProtocolGuid, NULL, (VOID **)&mSerial);
 
   mSlotOk = !EFI_ERROR (Tb710fuSlotQuery (&mSlotInfo, NULL, NULL, NULL));
   mSelected = 0;
@@ -1288,9 +1496,15 @@ UefiMain (
     BOOLEAN              ForceMenu;
 
     ZeroMem (&mMenuConfig, sizeof (mMenuConfig));
-    if (!EFI_ERROR (Tb710fuMenuLoadConfig (&mMenuConfig)) && (mMenuConfig.Count > 0)) {
-      mItems     = mMenuConfig.Items;
-      mItemCount = mMenuConfig.Count;
+    if (!EFI_ERROR (Tb710fuMenuLoadConfig (&mMenuConfig))) {
+      if (mMenuConfig.Count > 0) {
+        mItems     = mMenuConfig.Items;
+        mItemCount = mMenuConfig.Count;
+      } else {
+        // 配置只有 [boot] timeout/default 时，菜单项仍用内置项，但保留超时设置。
+        Tb710fuMenuDefaultItems (mDefaultItems, &mItemCount);
+        mItems = mDefaultItems;
+      }
     } else {
       Tb710fuMenuDefaultItems (mDefaultItems, &mItemCount);
       mItems = mDefaultItems;
@@ -1306,17 +1520,21 @@ UefiMain (
     // 默认不显示菜单：仅按住音量键，或配置明确给出非 0 timeout 时才进入界面
     if (!ForceMenu) {
       if (!mMenuConfig.Found || !mMenuConfig.HasTimeout || (mMenuConfig.Timeout == 0)) {
+        StartSerialBackground ();
         return EFI_SUCCESS;
       }
     }
 
-    if (mMenuConfig.HasTimeout) {
-      TimeoutMs = (mMenuConfig.Timeout > 0) ? (UINT32)mMenuConfig.Timeout * 1000U : 0;
+    // timeout 只由配置决定；强制显示但配置没写 timeout 时一直等待，不再偷偷切安卓。
+    if (mMenuConfig.HasTimeout && (mMenuConfig.Timeout > 0)) {
+      TimeoutMs = (UINT32)mMenuConfig.Timeout * 1000U;
     } else {
-      TimeoutMs = (UINT32)PcdGet16 (PcdMenuTimeoutSeconds) * 1000U;
+      TimeoutMs = 0;
     }
     ElapsedMs = 0;
-    Refresh ((TimeoutMs == 0) ? 0xFFFFFFFF : TimeoutMs / 1000);
+    mDefaultIndex  = ResolveDefaultIndex ();
+    mDefaultAction = mItems[mDefaultIndex].Action;
+    Refresh (TimeoutLeft (ElapsedMs, TimeoutMs));
   }
 
   PendingConfirm = FALSE;
@@ -1330,12 +1548,12 @@ UefiMain (
       if (RisingEdge (Now.VolumeDown, mLastEdges.VolumeDown)) {
         mSelected = (mSelected + 1) % mItemCount;
         ElapsedMs = 0;
-        Refresh (TimeoutMs / 1000 - ElapsedMs / 1000);
+        Refresh (TimeoutLeft (ElapsedMs, TimeoutMs));
       }
       if (RisingEdge (Now.VolumeUp, mLastEdges.VolumeUp)) {
         mSelected = (mSelected == 0) ? mItemCount - 1 : mSelected - 1;
         ElapsedMs = 0;
-        Refresh (TimeoutMs / 1000 - ElapsedMs / 1000);
+        Refresh (TimeoutLeft (ElapsedMs, TimeoutMs));
       }
 
       if (TouchTap) {
@@ -1343,7 +1561,7 @@ UefiMain (
         if (Index < mItemCount) {
           mSelected = Index;
           ElapsedMs = 0;
-          Refresh (TimeoutMs / 1000 - ElapsedMs / 1000);
+          Refresh (TimeoutLeft (ElapsedMs, TimeoutMs));
           TouchTap  = TRUE;   // 视为确认
         } else {
           TouchTap = FALSE;
@@ -1353,61 +1571,47 @@ UefiMain (
       if (ConfirmPressed (&Now, TouchTap)) {
         ElapsedMs = 0;
         PendingAction = mItems[mSelected].Action;
-        switch (PendingAction) {
-          case ACTION_BOOT:
-            mLastEdges = Now;
-            return EFI_SUCCESS;
 
-          case ACTION_ONESHOT:
-            ShowSlotInfo ();
-            Refresh ( 0xFFFFFFFF );
-            break;
-
-          case ACTION_FASTBOOTD:
-            BootToFastbootd ();
-            break;
-          case ACTION_FASTBOOT:
-            BootToBootloaderFastboot ();
-            break;
-          case ACTION_RECOVERY:
-            BootToRecoveryA ();
-            break;
-          case ACTION_EDL:
-            BootToEdl ();
-            break;
-          case ACTION_PERMANENT:
-            UnicodeSPrint (
-              Question,
-              sizeof (Question),
-              L"切到安卓槽 %s 并重启？\n安卓开机后会自动切回本固件，下次重启回到本菜单。",
-              Tb710fuSlotName ((mSlotInfo.ActiveSlot == TB710FU_SLOT_A) ? TB710FU_SLOT_B : TB710FU_SLOT_A)
-              );
-            break;
-
-          case ACTION_SHUTDOWN:
-            UnicodeSPrint (Question, sizeof (Question), L"确定关机？");
-            break;
-
-          case ACTION_CDC:
-            Refresh ( 0xFFFFFFFF );
-            DoCdcTest ();
-            break;
-
-          case ACTION_REBOOT:
-            gRT->ResetSystem (EfiResetWarm, EFI_SUCCESS, 0, NULL);
-            break;
-
-          default:
-            break;
+        if (PendingAction == ACTION_BOOT) {
+          mLastEdges = Now;
+          return EFI_SUCCESS;
         }
 
         if ((PendingAction == ACTION_PERMANENT) ||
             (PendingAction == ACTION_SHUTDOWN))
         {
+          if (PendingAction == ACTION_PERMANENT) {
+            UINT8  AndroidSlot;
+
+            if (!GetAndroidSlot (&AndroidSlot)) {
+              DrawToast (L"无法判定固件槽，已中止切换", COLOR_DANGER);
+              gBS->Stall (2500000);
+              TimeoutMs = 0;
+              Refresh (0xFFFFFFFF);
+              PendingAction = ACTION_BOOT;
+              mLastEdges = Now;
+              continue;
+            }
+            UnicodeSPrint (
+              Question,
+              sizeof (Question),
+              L"切到安卓槽 %s 并重启？\n安卓开机后会自动切回本固件，下次重启回到本菜单。",
+              Tb710fuSlotName (AndroidSlot)
+              );
+          } else {
+            UnicodeSPrint (Question, sizeof (Question), L"确定关机？");
+          }
+
           PendingConfirm = TRUE;
           YesSelected    = FALSE;
           Refresh (0xFFFFFFFF);
           DrawConfirm (Question, YesSelected);
+        } else {
+          Status = ExecuteAction (PendingAction);
+          if (EFI_ERROR (Status)) {
+            TimeoutMs = 0;
+          }
+          Refresh (0xFFFFFFFF);
         }
       }
     } else {
@@ -1442,10 +1646,9 @@ UefiMain (
       if (ConfirmPressed (&Now, TouchTap)) {
         PendingConfirm = FALSE;
         if (YesSelected) {
-          if (PendingAction == ACTION_SHUTDOWN) {
-            gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
-          } else {
-            DoSlotSwitch ();
+          Status = ExecuteAction (PendingAction);
+          if (EFI_ERROR (Status)) {
+            TimeoutMs = 0;
           }
         }
         Refresh ( 0xFFFFFFFF );
@@ -1459,15 +1662,29 @@ UefiMain (
     ElapsedMs += 10;
 
     if (!PendingConfirm && (TimeoutMs != 0) && (ElapsedMs >= TimeoutMs)) {
-      DEBUG ((DEBUG_INFO, "Tb710fuMenu: 超时无操作，自动进入安卓\n"));
-      DoSlotSwitch ();
-      return EFI_SUCCESS;   // DoSlotSwitch 内部已复位，正常不会走到这里
+      DEBUG ((DEBUG_INFO, "Tb710fuMenu: 超时无操作，执行默认项 %u\n", mDefaultIndex));
+      if (mDefaultAction == ACTION_BOOT) {
+        return EFI_SUCCESS;
+      }
+
+      Status = ExecuteAction (mDefaultAction);
+      if (EFI_ERROR (Status)) {
+        // 默认动作失败时不要退回 BDS 启动系统，停在菜单并显示错误。
+        DEBUG ((DEBUG_WARN, "Tb710fuMenu: 默认动作失败 (%r)，暂停自动执行\n", Status));
+        TimeoutMs = 0;
+        Refresh (0xFFFFFFFF);
+      } else if ((mDefaultAction != ACTION_ONESHOT) && (mDefaultAction != ACTION_CDC)) {
+        return EFI_SUCCESS;   // 复位类动作正常不会返回；返回则放行 BDS
+      } else {
+        // 信息/诊断类动作完成后留在菜单。
+        TimeoutMs = 0;
+        Refresh (0xFFFFFFFF);
+      }
     }
 
     if (!PendingConfirm) {
-      UINT32 Left = (TimeoutMs - ((ElapsedMs > TimeoutMs) ? TimeoutMs : ElapsedMs)) / 1000;
       if ((ElapsedMs % 1000) < 10) {
-        DrawFooter (Left);
+        DrawFooter (TimeoutLeft (ElapsedMs, TimeoutMs));
       }
     }
   }
