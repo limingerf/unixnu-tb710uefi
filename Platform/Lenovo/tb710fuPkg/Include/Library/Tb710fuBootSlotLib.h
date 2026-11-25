@@ -59,6 +59,18 @@ typedef struct {
   @retval EFI_SUCCESS         找到 A/B 分区并给出活动槽。
   @retval EFI_NOT_FOUND       没有找到任何带 A/B 分区的 GPT 磁盘。
 **/
+/**
+  判断 UEFI 固件当前位于哪个槽（依据 boot_a/boot_b 分区内容）。
+
+  @param[out] UefiSlot  TB710FU_SLOT_A / TB710FU_SLOT_B。
+  @retval EFI_NOT_FOUND 两个槽都未找到 MZ / _FVH 签名。
+**/
+EFI_STATUS
+EFIAPI
+Tb710fuSlotDetectUefiSlot (
+  OUT UINT8  *UefiSlot
+  );
+
 EFI_STATUS
 EFIAPI
 Tb710fuSlotQuery (

@@ -30,6 +30,7 @@
 
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
+#include <Library/CacheMaintenanceLib.h>
 #include <Library/DebugLib.h>
 #include <Library/IoLib.h>
 #include <Library/MemoryAllocationLib.h>
@@ -47,6 +48,7 @@
 #define UFS_POLL_STEP_US      10
 #define UFS_MAX_SLOTS         8
 #define UFS_CHUNK_BYTES       0x10000     // 单条 SCSI 命令 64KiB
+#define UFS_MAX_PRD_ENTRIES   16U         // 64KiB / 4KiB 页
 #define UFS_TRD_ALIGN         128
 
 #pragma pack(1)
@@ -198,6 +200,7 @@ UfsScsiCommand (
   UTP_COMMAND_UPIU  *CmdUpiu;
   UTP_RESPONSE_UPIU *RspUpiu;
   UTP_TR_PRD        *Prdt;
+  UINT16            PrdtCount;
   UINT32            ExpLen;
   UINT64            Deadline;
 
@@ -229,11 +232,19 @@ UfsScsiCommand (
   CmdUpiu->ExpDataTranLen = ExpLen;
   CopyMem (CmdUpiu->Cdb, Cdb, CdbLen);
 
-  // PRDT（单条，最大 256KiB）
+  // PRDT：按 4 KiB 页切分（最多 16 条），不假设缓冲区物理连续
+  PrdtCount = 0;
   if ((Dir != UfsNoData) && (Length != 0)) {
-    Prdt->DbCount = Length - 1;
-    Prdt->DbAddr  = (UINT32)RShiftU64 ((UINT64)(UINTN)Buffer, 2);
-    Prdt->DbAddrU = (UINT32)RShiftU64 ((UINT64)(UINTN)Buffer, 32);
+    UINTN Offset = 0;
+    while ((Offset < Length) && (PrdtCount < UFS_MAX_PRD_ENTRIES)) {
+      UINTN This = MIN (EFI_PAGE_SIZE, Length - Offset);
+      UINT64 Addr = (UINT64)(UINTN)Buffer + Offset;
+      Prdt[PrdtCount].DbCount  = (UINT16)(This - 1);
+      Prdt[PrdtCount].DbAddr   = (UINT32)RShiftU64 (Addr, 2);
+      Prdt[PrdtCount].DbAddrU  = (UINT32)RShiftU64 (Addr, 32);
+      Offset += This;
+      PrdtCount++;
+    }
   }
 
   Trd->Int    = UFS_INTERRUPT_COMMAND;
@@ -244,8 +255,13 @@ UfsScsiCommand (
   Trd->UcdBaU = (UINT32)RShiftU64 ((UINT64)(UINTN)Desc, 32);
   Trd->RuL    = 14;   // ROUNDUP8(52)/4
   Trd->RuO    = 8;    // ROUNDUP8(32)/4
-  Trd->PrdtL  = (Length == 0) ? 0 : 1;
+  Trd->PrdtL  = PrdtCount;
   Trd->PrdtO  = 22;
+
+  // DMA 一致性：写回并失效 D-cache，避免控制器读到脏数据
+  if ((Buffer != NULL) && (Length != 0)) {
+    WriteBackInvalidateDataCacheRange (Buffer, Length);
+  }
 
   MemoryFence ();
 
@@ -272,6 +288,12 @@ UfsScsiCommand (
     UfsWrite (UFS_HC_UTRLDBR_OFFSET, (UINT32)(BIT0 << Slot));
     return EFI_TIMEOUT;
   }
+
+  // 控制器写完内存后，让 CPU 看到的不是旧的 cache line
+  if ((Dir == UfsDataIn) && (Buffer != NULL) && (Length != 0)) {
+    InvalidateDataCacheRange (Buffer, Length);
+  }
+  MemoryFence ();
 
   if (Residual != NULL) {
     *Residual = SwapBytes32 (RspUpiu->ResTranCount);
@@ -729,7 +751,7 @@ InitializeTb710fuUfs (
   mUfs->Media.ReadOnly         = !mUfs->AllowWrite;
   mUfs->Media.WriteCaching     = FALSE;
   mUfs->Media.BlockSize        = BlockSize;
-  mUfs->Media.IoAlign          = 0;
+  mUfs->Media.IoAlign          = 4;   // PRDT 数据缓冲区要求字对齐
   mUfs->Media.LastBlock        = LastLba;
 
   mUfs->BlockIo.Revision    = EFI_BLOCK_IO_PROTOCOL_REVISION;

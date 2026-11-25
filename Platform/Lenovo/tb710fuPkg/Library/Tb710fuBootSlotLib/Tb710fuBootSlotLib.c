@@ -132,6 +132,88 @@ IsAbPartition (
   return FALSE;
 }
 
+#define GPT_LBA_BYTES  512ULL
+
+/**
+  以 GPT 的 512 字节 LBA 单位读取任意字节区间。
+  当 BlockIo 的逻辑块大于 512 字节（如 4K UFS）时，按整块读取后切片。
+**/
+STATIC
+EFI_STATUS
+GptReadBytes (
+  IN  EFI_DISK_IO_PROTOCOL   *DiskIo,
+  IN  EFI_BLOCK_IO_PROTOCOL  *BlockIo,
+  IN  UINT64                 Offset,
+  IN  UINTN                  Size,
+  OUT VOID                   *Buffer
+  )
+{
+  UINT32      BlockSize;
+  EFI_STATUS  Status;
+  UINT64      Start;
+  UINT64      End;
+  UINT8       *Tmp;
+
+  BlockSize = BlockIo->Media->BlockSize;
+  if (BlockSize <= GPT_LBA_BYTES) {
+    return DiskIo->ReadDisk (DiskIo, BlockIo->Media->MediaId, Offset, Size, Buffer);
+  }
+
+  Start = Offset & ~((UINT64)BlockSize - 1);
+  End   = (Offset + Size + BlockSize - 1) & ~((UINT64)BlockSize - 1);
+  Tmp   = AllocatePool ((UINTN)(End - Start));
+  if (Tmp == NULL) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  Status = DiskIo->ReadDisk (DiskIo, BlockIo->Media->MediaId, Start, (UINTN)(End - Start), Tmp);
+  if (!EFI_ERROR (Status)) {
+    CopyMem (Buffer, Tmp + (UINTN)(Offset - Start), Size);
+  }
+  FreePool (Tmp);
+  return Status;
+}
+
+/**
+  以 GPT 的 512 字节 LBA 单位写入任意字节区间（整块读-改-写）。
+**/
+STATIC
+EFI_STATUS
+GptWriteBytes (
+  IN EFI_DISK_IO_PROTOCOL   *DiskIo,
+  IN EFI_BLOCK_IO_PROTOCOL  *BlockIo,
+  IN UINT64                 Offset,
+  IN UINTN                  Size,
+  IN CONST VOID             *Buffer
+  )
+{
+  UINT32      BlockSize;
+  EFI_STATUS  Status;
+  UINT64      Start;
+  UINT64      End;
+  UINT8       *Tmp;
+
+  BlockSize = BlockIo->Media->BlockSize;
+  if (BlockSize <= GPT_LBA_BYTES) {
+    return DiskIo->WriteDisk (DiskIo, BlockIo->Media->MediaId, Offset, Size, (VOID *)Buffer);
+  }
+
+  Start = Offset & ~((UINT64)BlockSize - 1);
+  End   = (Offset + Size + BlockSize - 1) & ~((UINT64)BlockSize - 1);
+  Tmp   = AllocatePool ((UINTN)(End - Start));
+  if (Tmp == NULL) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  Status = DiskIo->ReadDisk (DiskIo, BlockIo->Media->MediaId, Start, (UINTN)(End - Start), Tmp);
+  if (!EFI_ERROR (Status)) {
+    CopyMem (Tmp + (UINTN)(Offset - Start), Buffer, Size);
+    Status = DiskIo->WriteDisk (DiskIo, BlockIo->Media->MediaId, Start, (UINTN)(End - Start), Tmp);
+  }
+  FreePool (Tmp);
+  return Status;
+}
+
 /**
   从指定 LBA 读 GPT 头并做基本校验。
 **/
@@ -146,10 +228,10 @@ ReadGptHeader (
 {
   EFI_STATUS  Status;
 
-  Status = DiskIo->ReadDisk (
+  Status = GptReadBytes (
                      DiskIo,
-                     BlockIo->Media->MediaId,
-                     MultU64x32 (Lba, BlockIo->Media->BlockSize),
+                     BlockIo,
+                     MultU64x32 (Lba, GPT_LBA_BYTES),
                      sizeof (EFI_PARTITION_TABLE_HEADER),
                      Header
                      );
@@ -220,10 +302,10 @@ ReadEntries (
     return EFI_OUT_OF_RESOURCES;
   }
 
-  Status = DiskIo->ReadDisk (
+  Status = GptReadBytes (
                      DiskIo,
-                     BlockIo->Media->MediaId,
-                     MultU64x32 (Header->PartitionEntryLBA, BlockIo->Media->BlockSize),
+                     BlockIo,
+                     MultU64x32 (Header->PartitionEntryLBA, GPT_LBA_BYTES),
                      Size,
                      *Entries
                      );
@@ -341,6 +423,86 @@ InspectDisk (
 
 EFI_STATUS
 EFIAPI
+Tb710fuSlotDetectUefiSlot (
+  OUT UINT8  *UefiSlot
+  )
+{
+  EFI_STATUS                 Status;
+  EFI_HANDLE                 *Handles;
+  UINTN                      HandleCount;
+  UINTN                      Index;
+  EFI_BLOCK_IO_PROTOCOL      *BlockIo;
+  EFI_DISK_IO_PROTOCOL       *DiskIo;
+  EFI_PARTITION_TABLE_HEADER Header;
+  EFI_PARTITION_ENTRY        *Entries;
+  UINTN                      EntriesSize;
+  UINTN                      EntryIndex;
+  UINT8                      Slot;
+  UINT8                      Found;
+  UINT8                      Buffer[4096];
+  CHAR8                      NameAscii[36];
+
+  if (UefiSlot == NULL) {
+    return EFI_INVALID_PARAMETER;
+  }
+  *UefiSlot = TB710FU_SLOT_UNKNOWN;
+
+  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &HandleCount, &Handles);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  Found = 0;
+  for (Index = 0; Index < HandleCount; Index++) {
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&BlockIo))) {
+      continue;
+    }
+    if ((BlockIo->Media == NULL) || BlockIo->Media->LogicalPartition) {
+      continue;
+    }
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiDiskIoProtocolGuid, (VOID **)&DiskIo))) {
+      continue;
+    }
+    if (EFI_ERROR (ReadGptHeader (DiskIo, BlockIo, 1, &Header))) {
+      continue;
+    }
+    if (EFI_ERROR (ReadEntries (DiskIo, BlockIo, &Header, &Entries, &EntriesSize))) {
+      continue;
+    }
+
+    for (EntryIndex = 0; EntryIndex < Header.NumberOfPartitionEntries; EntryIndex++) {
+      if (!IsAbPartition (Entries[EntryIndex].PartitionName, &Slot)) {
+        continue;
+      }
+      PartitionNameToAscii (Entries[EntryIndex].PartitionName, NameAscii, sizeof (NameAscii));
+      if (AsciiStrCmp (NameAscii, (Slot == TB710FU_SLOT_A) ? "boot_a" : "boot_b") != 0) {
+        continue;
+      }
+      if (EFI_ERROR (GptReadBytes (DiskIo, BlockIo, MultU64x32 (Entries[EntryIndex].StartingLBA, 512),
+                                   sizeof (Buffer), Buffer))) {
+        continue;
+      }
+      if (((Buffer[0] == 'M') && (Buffer[1] == 'Z')) || (CompareMem (Buffer + 40, "_FVH", 4) == 0)) {
+        Found |= (Slot == TB710FU_SLOT_A) ? 0x1 : 0x2;
+      }
+    }
+    FreePool (Entries);
+  }
+  FreePool (Handles);
+
+  if (Found == 0x1) {
+    *UefiSlot = TB710FU_SLOT_A;
+    return EFI_SUCCESS;
+  }
+  if (Found == 0x2) {
+    *UefiSlot = TB710FU_SLOT_B;
+    return EFI_SUCCESS;
+  }
+  return EFI_NOT_FOUND;
+}
+
+EFI_STATUS
+EFIAPI
 Tb710fuSlotQuery (
   OUT TB710FU_SLOT_INFO        *Info,
   OUT EFI_HANDLE               *DiskHandle OPTIONAL,
@@ -432,10 +594,10 @@ CommitGpt (
   EntriesCrc = CalculateCrc32 (Entries, EntriesSize);
 
   // 1. 分区项：主表位置
-  Status = DiskIo->WriteDisk (
+  Status = GptWriteBytes (
                      DiskIo,
-                     BlockIo->Media->MediaId,
-                     MultU64x32 (Primary->PartitionEntryLBA, BlockIo->Media->BlockSize),
+                     BlockIo,
+                     MultU64x32 (Primary->PartitionEntryLBA, GPT_LBA_BYTES),
                      EntriesSize,
                      Entries
                      );
@@ -444,10 +606,10 @@ CommitGpt (
   }
 
   // 2. 分区项：备份表位置
-  Status = DiskIo->WriteDisk (
+  Status = GptWriteBytes (
                      DiskIo,
-                     BlockIo->Media->MediaId,
-                     MultU64x32 (Backup->PartitionEntryLBA, BlockIo->Media->BlockSize),
+                     BlockIo,
+                     MultU64x32 (Backup->PartitionEntryLBA, GPT_LBA_BYTES),
                      EntriesSize,
                      Entries
                      );
@@ -459,11 +621,11 @@ CommitGpt (
   Primary->PartitionEntryArrayCRC32 = EntriesCrc;
   Primary->Header.CRC32       = 0;
   Primary->Header.CRC32       = CalculateCrc32 (Primary, Primary->Header.HeaderSize);
-  Status = DiskIo->WriteDisk (
+  Status = GptWriteBytes (
                      DiskIo,
-                     BlockIo->Media->MediaId,
-                     MultU64x32 (Primary->MyLBA, BlockIo->Media->BlockSize),
-                     sizeof (EFI_PARTITION_TABLE_HEADER),
+                     BlockIo,
+                     MultU64x32 (Primary->MyLBA, GPT_LBA_BYTES),
+                     Primary->Header.HeaderSize,
                      Primary
                      );
   if (EFI_ERROR (Status)) {
@@ -474,11 +636,11 @@ CommitGpt (
   Backup->PartitionEntryArrayCRC32 = EntriesCrc;
   Backup->Header.CRC32       = 0;
   Backup->Header.CRC32       = CalculateCrc32 (Backup, Backup->Header.HeaderSize);
-  Status = DiskIo->WriteDisk (
+  Status = GptWriteBytes (
                      DiskIo,
-                     BlockIo->Media->MediaId,
-                     MultU64x32 (Backup->MyLBA, BlockIo->Media->BlockSize),
-                     sizeof (EFI_PARTITION_TABLE_HEADER),
+                     BlockIo,
+                     MultU64x32 (Backup->MyLBA, GPT_LBA_BYTES),
+                     Backup->Header.HeaderSize,
                      Backup
                      );
   if (EFI_ERROR (Status)) {

@@ -204,7 +204,7 @@ InitializeTb710fuDisplay (
   }
 
   BaseAddress    = Region.Address;
-  FrameBufferSize = (UINTN)Width * Height * (ColorDepth / 8);
+  FrameBufferSize = (UINTN)PcdGet32 (PcdPanelStridePixels) * Height * (ColorDepth / 8);
 
   if (FrameBufferSize > Region.Length) {
     DEBUG ((
@@ -250,7 +250,7 @@ InitializeTb710fuDisplay (
   mGop.Mode->Info->PixelFormat          = PixelBlueGreenRedReserved8BitPerColor;
   mGop.Mode->SizeOfInfo                 = sizeof (EFI_GRAPHICS_OUTPUT_MODE_INFORMATION);
   mGop.Mode->FrameBufferBase            = BaseAddress;
-  mGop.Mode->FrameBufferSize            = (UINTN)Width * Height * (ColorDepth / 8);
+  mGop.Mode->FrameBufferSize            = FrameBufferSize;
 
   {
     UINTN ConfigureSize = 0;

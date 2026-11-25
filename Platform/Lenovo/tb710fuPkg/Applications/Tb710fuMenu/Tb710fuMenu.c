@@ -855,6 +855,7 @@ DoSlotSwitch (
 {
   EFI_STATUS                 Status;
   UINT8                      Target;
+  UINT8                      UefiSlot;
   TB710FU_SLOT_APPLY_RESULT  Result;
 
   if (!mSlotOk) {
@@ -863,7 +864,12 @@ DoSlotSwitch (
     return EFI_NOT_FOUND;
   }
 
-  Target = (mSlotInfo.ActiveSlot == TB710FU_SLOT_A) ? TB710FU_SLOT_B : TB710FU_SLOT_A;
+  // 以 boot 分区内容判定固件所在槽，安卓槽是另一侧；避免固件位于 A 槽时切回自己。
+  if (!EFI_ERROR (Tb710fuSlotDetectUefiSlot (&UefiSlot))) {
+    Target = (UefiSlot == TB710FU_SLOT_A) ? TB710FU_SLOT_B : TB710FU_SLOT_A;
+  } else {
+    Target = (mSlotInfo.ActiveSlot == TB710FU_SLOT_A) ? TB710FU_SLOT_B : TB710FU_SLOT_A;
+  }
 
   ZeroMem (&Result, sizeof (Result));
   Status = Tb710fuSlotSetActive (Target, FALSE, &Result);
