@@ -185,6 +185,7 @@ Tb710fuI2cWrite (
 {
   UINTN   Index;
   UINT32  FifoStatus;
+  UINT32  Timeout;
 
   if (!mI2cReady || (Base != mI2cBase)) {
     return EFI_NOT_READY;
@@ -197,9 +198,17 @@ Tb710fuI2cWrite (
   MmioWrite32 (Base + SE_I2C_RX_TRANS_LEN, 0);
 
   for (Index = 0; Index < Length; Index++) {
-    // TX FIFO 未满即可写入；多等一轮也无害
-    FifoStatus = MmioRead32 (Base + SE_GENI_TX_FIFO_STATUS);
-    (VOID)FifoStatus;
+    // 等 TX FIFO 出现空位（保守按 8 条上限，GENI FIFO 深度通常不小于 8）
+    Timeout = 100000;
+    do {
+      FifoStatus = MmioRead32 (Base + SE_GENI_TX_FIFO_STATUS) & 0x1FU;
+      if (FifoStatus < 8) {
+        break;
+      }
+    } while (--Timeout != 0);
+    if (Timeout == 0) {
+      return EFI_TIMEOUT;
+    }
     MmioWrite32 (Base + SE_GENI_TX_FIFO0, Buffer[Index]);
   }
 
