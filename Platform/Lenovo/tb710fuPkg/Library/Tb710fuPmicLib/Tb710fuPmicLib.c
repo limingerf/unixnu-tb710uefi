@@ -134,15 +134,13 @@ BuildApidMap (
 
     Ppid  = RegVal & SPMI_PPID_MASK;
     Owner = MmioRead32 (Cnfg + SPMI_CNFG_APID_OWNER (Index));
-    if ((Owner & SPMI_OWNER_EE_MASK) != Ee) {
-      // 该 APID 属于其他执行环境，不允许写入，也避免覆盖其映射。
-      continue;
-    }
-
-    if ((RegVal & SPMI_IRQ_OWNER_MASK) != 0) {
-      // 中断归属本 EE 时优先采用（与 Linux 选路一致）。
-      mSpmi.PpidToApid[Ppid] = (UINT16)Index;
+    if ((Owner & SPMI_OWNER_EE_MASK) == Ee) {
+      if (((RegVal & SPMI_IRQ_OWNER_MASK) != 0) || (mSpmi.PpidToApid[Ppid] == SPMI_APID_INVALID)) {
+        // 中断归属或所有权属于本 EE 时优先采用
+        mSpmi.PpidToApid[Ppid] = (UINT16)Index;
+      }
     } else if (mSpmi.PpidToApid[Ppid] == SPMI_APID_INVALID) {
+      // 观测者通道支持只读访问其他 EE 的外设（如 PON / GPIO6）
       mSpmi.PpidToApid[Ppid] = (UINT16)Index;
     }
   }

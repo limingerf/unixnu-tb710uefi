@@ -427,7 +427,7 @@ BuildDevicePath (
   Node        = (TB710FU_VENDOR_PATH_NODE *)Path;
   Node->Type    = 0x03;   // Hardware
   Node->SubType = 0x05;   // Vendor
-  WriteUnaligned16 ((UINT16 *)&Node->Length[0], (UINT16)(sizeof (TB710FU_VENDOR_PATH_NODE) + 4));
+  WriteUnaligned16 ((UINT16 *)&Node->Length[0], (UINT16)sizeof (TB710FU_VENDOR_PATH_NODE));
   CopyGuid (&Node->Guid, &mVendorGuid);
 
   // 尾部放 End of Device Path (0x7F,0xFF,0x04,0x00)

@@ -670,24 +670,29 @@ UfsHostInit (
   DEBUG ((DEBUG_INFO, "Tb710fuUfs: CAP=0x%08x VER=0x%08x 槽数=%u\n",
           Cap, UfsRead (UFS_HC_VER_OFFSET), Nutrs));
 
-  // 关闭再使能主机控制器
+  // 若 ABL 已使能控制器且 UFS 链路已建好（HCE=1 且 DP=1），保留现成链路，
+  // 避免在无 QMP PHY 初始化的情况下关闭 HCE 导致链路永久断开。
   Data = UfsRead (UFS_HC_ENABLE_OFFSET);
-  if ((Data & UFS_HC_HCE_EN) != 0) {
-    UfsWrite (UFS_HC_ENABLE_OFFSET, 0);
-    if (EFI_ERROR (UfsWaitBit (UFS_HC_ENABLE_OFFSET, UFS_HC_HCE_EN, FALSE))) {
-      DEBUG ((DEBUG_ERROR, "Tb710fuUfs: 关闭 HCE 超时\n"));
+  if (((Data & UFS_HC_HCE_EN) == 0) ||
+      ((UfsRead (UFS_HC_STATUS_OFFSET) & UFS_HC_HCS_DP) == 0))
+  {
+    if ((Data & UFS_HC_HCE_EN) != 0) {
+      UfsWrite (UFS_HC_ENABLE_OFFSET, 0);
+      if (EFI_ERROR (UfsWaitBit (UFS_HC_ENABLE_OFFSET, UFS_HC_HCE_EN, FALSE))) {
+        DEBUG ((DEBUG_ERROR, "Tb710fuUfs: 关闭 HCE 超时\n"));
+        return EFI_DEVICE_ERROR;
+      }
+    }
+
+    UfsWrite (UFS_HC_ENABLE_OFFSET, UFS_HC_HCE_EN);
+    if (EFI_ERROR (UfsWaitBit (UFS_HC_ENABLE_OFFSET, UFS_HC_HCE_EN, TRUE))) {
+      DEBUG ((DEBUG_ERROR, "Tb710fuUfs: 使能 HCE 超时\n"));
       return EFI_DEVICE_ERROR;
     }
-  }
-
-  UfsWrite (UFS_HC_ENABLE_OFFSET, UFS_HC_HCE_EN);
-  if (EFI_ERROR (UfsWaitBit (UFS_HC_ENABLE_OFFSET, UFS_HC_HCE_EN, TRUE))) {
-    DEBUG ((DEBUG_ERROR, "Tb710fuUfs: 使能 HCE 超时\n"));
-    return EFI_DEVICE_ERROR;
-  }
-  if (EFI_ERROR (UfsWaitBit (UFS_HC_STATUS_OFFSET, UFS_HC_HCS_UCRDY, TRUE))) {
-    DEBUG ((DEBUG_ERROR, "Tb710fuUfs: UCRDY 未就绪\n"));
-    return EFI_DEVICE_ERROR;
+    if (EFI_ERROR (UfsWaitBit (UFS_HC_STATUS_OFFSET, UFS_HC_HCS_UCRDY, TRUE))) {
+      DEBUG ((DEBUG_ERROR, "Tb710fuUfs: UCRDY 未就绪\n"));
+      return EFI_DEVICE_ERROR;
+    }
   }
 
   // UTRL：多分配一个对齐余量页，但只清零实际表大小，避免对齐后越界清零。

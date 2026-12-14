@@ -1355,11 +1355,15 @@ DoCdcTest (
   }
 
   SerialPrint ("\r\n== TB710FU UEFI DIAG ==\r\n");
-  Len  = AsciiSPrint (
-           Buffer, sizeof (Buffer),
-           "slot active=%u count=%u ab_parts=%u\r\n",
-           mSlotInfo.ActiveSlot, mSlotInfo.SlotCount, mSlotInfo.AbPartitionCount
-           );
+  if (mSlotOk) {
+    Len  = AsciiSPrint (
+             Buffer, sizeof (Buffer),
+             "slot active=%u count=%u ab_parts=%u\r\n",
+             mSlotInfo.ActiveSlot, mSlotInfo.SlotCount, mSlotInfo.AbPartitionCount
+             );
+  } else {
+    Len  = AsciiSPrint (Buffer, sizeof (Buffer), "slot unavailable\r\n");
+  }
   SerialPrint (Buffer);
   (VOID)Len;
 
