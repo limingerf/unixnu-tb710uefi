@@ -36,6 +36,7 @@
 #include "Protocol/Tb710fuKey.h"
 #include "Protocol/Tb710fuTouch.h"
 #include "Protocol/Tb710fuPanelPower.h"
+#include "Protocol/Tb710fuUfsBootLun.h"
 #include "Tb710fuFont.h"
 #include "Tb710fuMenuConfig.h"
 
@@ -69,11 +70,12 @@
 #define ACTION_RECOVERY    TB710FU_ACTION_RECOVERY
 #define ACTION_EDL         TB710FU_ACTION_EDL
 #define ACTION_ONESHOT     TB710FU_ACTION_SLOT_INFO
+#define ACTION_RESET_SLOT  TB710FU_ACTION_RESET_SLOT
 #define ACTION_CDC         TB710FU_ACTION_CDC
 #define ACTION_REBOOT      TB710FU_ACTION_REBOOT
 #define ACTION_SHUTDOWN    TB710FU_ACTION_SHUTDOWN
 
-STATIC TB710FU_MENU_ITEM    mDefaultItems[10];
+STATIC TB710FU_MENU_ITEM    mDefaultItems[TB710FU_MENU_MAX_ITEMS];
 STATIC TB710FU_MENU_CONFIG  mMenuConfig;
 STATIC TB710FU_MENU_ITEM    *mItems;
 STATIC UINTN                mItemCount;
@@ -101,6 +103,7 @@ STATIC BOOLEAN  mSerialPolling;
 STATIC VOID SerialPrint (IN CHAR8 *Text);
 STATIC VOID DoCdcTest (VOID);
 STATIC EFI_STATUS DoSlotSwitch (VOID);
+STATIC EFI_STATUS DoResetSlot (VOID);
 
 STATIC
 UINT32
@@ -1150,7 +1153,7 @@ SerialDispatch (
   )
 {
   if ((AsciiStrCmp (Command, "help") == 0) || (AsciiStrCmp (Command, "?") == 0)) {
-    SerialPrint ("commands: fastbootd | fastboot | recovery | edl | diag | slot | help\r\n");
+    SerialPrint ("commands: fastbootd | fastboot | recovery | edl | diag | slot | resetslot | help\r\n");
   } else if (AsciiStrCmp (Command, "fastbootd") == 0) {
     SerialPrint ("switching slot A and writing boot-fastboot...\r\n");
     (VOID)BootToFastbootd ();
@@ -1168,6 +1171,9 @@ SerialDispatch (
   } else if (AsciiStrCmp (Command, "slot") == 0) {
     SerialPrint ("slot info\r\n");
     ShowSlotInfo ();
+  } else if (AsciiStrCmp (Command, "resetslot") == 0) {
+    SerialPrint ("resetting active slot and BCB...\r\n");
+    (VOID)DoResetSlot ();
   } else if (Command[0] != '\0') {
     SerialPrint ("unknown command; type help\r\n");
   }
@@ -1253,11 +1259,42 @@ DoSlotSwitch (
     return Status;
   }
 
+  (VOID)Tb710fuBootSlotWriteBcb ("", NULL);
   DrawToast (L"已切到安卓槽，正在重启", COLOR_OK);
   Tb710fuSlotQuery (&mSlotInfo, NULL, NULL, NULL);
   gBS->Stall (1500000);
   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
 
+  return EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
+DoResetSlot (
+  VOID
+  )
+{
+  EFI_STATUS                 Status;
+  TB710FU_SLOT_APPLY_RESULT  Result;
+
+  if (!mSlotOk || (mSlotInfo.ActiveSlot == TB710FU_SLOT_UNKNOWN)) {
+    DrawToast (L"未找到 A/B 分区表，无法切换", COLOR_DANGER);
+    gBS->Stall (2000000);
+    return EFI_NOT_FOUND;
+  }
+
+  ZeroMem (&Result, sizeof (Result));
+  Status = Tb710fuSlotSetActive (mSlotInfo.ActiveSlot, FALSE, &Result);
+  if (EFI_ERROR (Status)) {
+    DrawToast (L"重设槽位失败", COLOR_DANGER);
+    gBS->Stall (2500000);
+    return Status;
+  }
+
+  (VOID)Tb710fuBootSlotWriteBcb ("", NULL);
+  (VOID)Tb710fuSlotQuery (&mSlotInfo, NULL, NULL, NULL);
+  DrawToast (L"槽位已重设", COLOR_OK);
+  gBS->Stall (1500000);
   return EFI_SUCCESS;
 }
 
@@ -1283,6 +1320,8 @@ ExecuteAction (
     case ACTION_ONESHOT:
       ShowSlotInfo ();
       return EFI_SUCCESS;
+    case ACTION_RESET_SLOT:
+      return DoResetSlot ();
     case ACTION_CDC:
       DoCdcTest ();
       return EFI_SUCCESS;
@@ -1339,10 +1378,18 @@ DoCdcTest (
 
   SerialPrint ("\r\n== TB710FU UEFI DIAG ==\r\n");
   if (mSlotOk) {
+    TB710FU_UFS_BOOT_LUN_PROTOCOL  *BootLunProto;
+    UINT8                          BootLun = 0;
+
+    if (!EFI_ERROR (gBS->LocateProtocol (&gTb710fuUfsBootLunProtocolGuid, NULL, (VOID **)&BootLunProto)) &&
+        (BootLunProto != NULL))
+    {
+      (VOID)BootLunProto->GetBootLun (BootLunProto, &BootLun);
+    }
     Len  = AsciiSPrint (
              Buffer, sizeof (Buffer),
-             "slot active=%u count=%u ab_parts=%u\r\n",
-             mSlotInfo.ActiveSlot, mSlotInfo.SlotCount, mSlotInfo.AbPartitionCount
+             "slot active=%u count=%u ab_parts=%u boot_lun=%u\r\n",
+             mSlotInfo.ActiveSlot, mSlotInfo.SlotCount, mSlotInfo.AbPartitionCount, BootLun
              );
   } else {
     Len  = AsciiSPrint (Buffer, sizeof (Buffer), "slot unavailable\r\n");
@@ -1392,10 +1439,12 @@ DoCdcTest (
               Battery.Estimated, Battery.ChargeState, Battery.AdapterPresent
               );
       SerialPrint (Buffer);
-      Size = sizeof (Buffer);
-      if (!EFI_ERROR (mBattery->GetDiag (mBattery, Buffer, &Size))) {
-        SerialPrint (Buffer);
-      }
+    } else {
+      SerialPrint ("battery: unavailable\r\n");
+    }
+    Size = sizeof (Buffer);
+    if (!EFI_ERROR (mBattery->GetDiag (mBattery, Buffer, &Size))) {
+      SerialPrint (Buffer);
     }
   }
 
@@ -1591,6 +1640,7 @@ UefiMain (
         }
 
         if ((PendingAction == ACTION_PERMANENT) ||
+            (PendingAction == ACTION_RESET_SLOT) ||
             (PendingAction == ACTION_SHUTDOWN))
         {
           if (PendingAction == ACTION_PERMANENT) {
@@ -1611,6 +1661,8 @@ UefiMain (
               L"切到安卓槽 %s 并重启？安卓开机后会自动切回本固件，下次重启回到本菜单。",
               Tb710fuSlotName (AndroidSlot)
               );
+          } else if (PendingAction == ACTION_RESET_SLOT) {
+            UnicodeSPrint (Question, sizeof (Question), L"重设 A/B 槽位状态并清除 BCB？");
           } else {
             UnicodeSPrint (Question, sizeof (Question), L"确定关机？");
           }
@@ -1694,7 +1746,10 @@ UefiMain (
         DEBUG ((DEBUG_WARN, "Tb710fuMenu: 默认动作失败 (%r)，暂停自动执行\n", Status));
         TimeoutMs = 0;
         Refresh (0xFFFFFFFF);
-      } else if ((mDefaultAction != ACTION_ONESHOT) && (mDefaultAction != ACTION_CDC)) {
+      } else if ((mDefaultAction != ACTION_ONESHOT) &&
+                 (mDefaultAction != ACTION_RESET_SLOT) &&
+                 (mDefaultAction != ACTION_CDC))
+      {
         return EFI_SUCCESS;   // 复位类动作正常不会返回；返回则放行 BDS
       } else {
         // 信息/诊断类动作完成后留在菜单。

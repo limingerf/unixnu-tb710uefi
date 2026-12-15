@@ -18,6 +18,7 @@
 #include <Uefi/UefiGpt.h>
 
 #include "Library/Tb710fuBootSlotLib.h"
+#include "Protocol/Tb710fuUfsBootLun.h"
 #include "Tb710fuBoard.h"
 
 //
@@ -955,8 +956,12 @@ Tb710fuSlotSetActive (
   WantSuffix = TargetSlot;
   Changed    = 0;
 
-  // 高通 SM8650 A/B 槽位使用非活动槽 GUID (77036CD4-03D5-42BB-8ED1-37E5A88BAA34)；
-  // 若目标槽 boot_<target> 当前为非活动 GUID，必须将所有同名 _a/_b 分区的 PartitionTypeGUID 互换。
+  // 高通 SM8650 A/B 槽位切换与重设（与实机 fastboot --set-active 对齐）：
+  //   1) 目标槽 boot_<target> 为非活动 GUID 时互换 LUN 4 所有 _a/_b 分区对 GUID；
+  //   2) 更新所有 _a/_b 分区对 Attributes 字节 6：
+  //      - boot_<target>=0x3F (prio=3,active=1,tries=7), boot_<other>=0x3A (prio=2,active=0,tries=7)；
+  //      - 其余 *_<target>=0x04 (active=1), *_<other>=0x00 (active=0)；
+  //   3) 通过 UFS Query Request 将 bBootLunEn 切到目标槽（A=1, B=2）。
   {
     STATIC CONST EFI_GUID  QcomInactiveGuid = {
       0x77036CD4, 0x03D5, 0x42BB, { 0x8E, 0xD1, 0x37, 0xE5, 0xA8, 0x8B, 0xAA, 0x34 }
@@ -982,90 +987,112 @@ Tb710fuSlotSetActive (
       }
     }
 
-    if (NeedGuidSwap) {
-      for (Index = 0; Index < Primary.NumberOfPartitionEntries; Index++) {
-        UINTN  Len;
-        if (IsZeroGuid (&Entries[Index].PartitionTypeGUID)) {
+    for (Index = 0; Index < Primary.NumberOfPartitionEntries; Index++) {
+      UINTN    Len;
+      BOOLEAN  IsBootPair;
+
+      if (IsZeroGuid (&Entries[Index].PartitionTypeGUID)) {
+        continue;
+      }
+      PartitionNameToAscii (Entries[Index].PartitionName, NameA, sizeof (NameA));
+      Len = AsciiStrLen (NameA);
+      if ((Len <= 2) || (NameA[Len - 2] != '_') || (NameA[Len - 1] != 'a')) {
+        continue;
+      }
+      IsBootPair = (AsciiStrCmp (NameA, "boot_a") == 0);
+
+      for (Peer = 0; Peer < Primary.NumberOfPartitionEntries; Peer++) {
+        if (IsZeroGuid (&Entries[Peer].PartitionTypeGUID)) {
           continue;
         }
-        PartitionNameToAscii (Entries[Index].PartitionName, NameA, sizeof (NameA));
-        Len = AsciiStrLen (NameA);
-        if ((Len <= 2) || (NameA[Len - 2] != '_') || (NameA[Len - 1] != 'a')) {
-          continue;
-        }
-        for (Peer = 0; Peer < Primary.NumberOfPartitionEntries; Peer++) {
-          if (IsZeroGuid (&Entries[Peer].PartitionTypeGUID)) {
-            continue;
-          }
-          PartitionNameToAscii (Entries[Peer].PartitionName, NameB, sizeof (NameB));
-          if ((AsciiStrLen (NameB) == Len) &&
-              (AsciiStrnCmp (NameA, NameB, Len - 1) == 0) &&
-              (NameB[Len - 1] == 'b'))
+        PartitionNameToAscii (Entries[Peer].PartitionName, NameB, sizeof (NameB));
+        if ((AsciiStrLen (NameB) == Len) &&
+            (AsciiStrnCmp (NameA, NameB, Len - 1) == 0) &&
+            (NameB[Len - 1] == 'b'))
+        {
+          UINTN   ActiveIdx   = (WantSuffix == TB710FU_SLOT_A) ? Index : Peer;
+          UINTN   InactiveIdx = (WantSuffix == TB710FU_SLOT_A) ? Peer : Index;
+          UINT64  ActiveNew;
+          UINT64  InactiveNew;
+
+          if (NeedGuidSwap ||
+              (CompareGuid (&Entries[ActiveIdx].PartitionTypeGUID, &QcomInactiveGuid) &&
+               !CompareGuid (&Entries[InactiveIdx].PartitionTypeGUID, &QcomInactiveGuid)))
           {
             EFI_GUID  TmpGuid = Entries[Index].PartitionTypeGUID;
             Entries[Index].PartitionTypeGUID = Entries[Peer].PartitionTypeGUID;
             Entries[Peer].PartitionTypeGUID  = TmpGuid;
             Changed++;
-            break;
           }
+
+          ActiveNew   = (Entries[ActiveIdx].Attributes & ~(0xFFULL << 48)) | ((IsBootPair ? 0x3FULL : 0x04ULL) << 48);
+          InactiveNew = (Entries[InactiveIdx].Attributes & ~(0xFFULL << 48)) | ((IsBootPair ? 0x3AULL : 0x00ULL) << 48);
+          if (ActiveNew != Entries[ActiveIdx].Attributes) {
+            Entries[ActiveIdx].Attributes = ActiveNew;
+            Changed++;
+          }
+          if (InactiveNew != Entries[InactiveIdx].Attributes) {
+            Entries[InactiveIdx].Attributes = InactiveNew;
+            Changed++;
+          }
+          break;
         }
       }
     }
   }
+  (VOID)Slot;
 
-  for (Index = 0; Index < Primary.NumberOfPartitionEntries; Index++) {
-    if (IsZeroGuid (&Entries[Index].PartitionTypeGUID)) {
-      continue;
+  if (DryRun) {
+    DEBUG ((DEBUG_INFO, "Tb710fuSlot: [演练] 将改动 %u 项，目标槽 %s\n", Changed, Tb710fuSlotName (TargetSlot)));
+    if (Result != NULL) {
+      Result->Changed        = (Changed != 0);
+      Result->PartitionCount = Info.AbPartitionCount;
     }
-    if (!IsAbPartition (Entries[Index].PartitionName, &Slot)) {
-      continue;
-    }
+    FreePool (Entries);
+    return EFI_SUCCESS;
+  }
 
-    if (Slot == WantSuffix) {
-      UINT64  NewAttr = Entries[Index].Attributes;
-      NewAttr |= TB710FU_AB_ATTR_SLOT_ACTIVE | TB710FU_AB_ATTR_PRIORITY_MASK | TB710FU_AB_ATTR_RETRY_DEFAULT;
-      NewAttr &= ~TB710FU_AB_ATTR_UNBOOTABLE;
-      if (NewAttr != Entries[Index].Attributes) {
-        Entries[Index].Attributes = NewAttr;
-        Changed++;
-      }
-    } else {
-      if ((Entries[Index].Attributes & TB710FU_AB_ATTR_SLOT_ACTIVE) != 0) {
-        Entries[Index].Attributes &= ~TB710FU_AB_ATTR_SLOT_ACTIVE;
+  Status = EFI_SUCCESS;
+  if (Changed != 0) {
+    Status = CommitGpt (DiskIo, BlockIo, &Primary, &Backup, Entries, EntriesSize);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR, "Tb710fuSlot: 写 GPT 失败 (%r)\n", Status));
+      FreePool (Entries);
+      return Status;
+    }
+  }
+
+  // 同步切换 UFS Boot LUN (bBootLunEn: Slot A -> LUN 1, Slot B -> LUN 2)
+  {
+    TB710FU_UFS_BOOT_LUN_PROTOCOL  *BootLunProto;
+    UINT8                          WantBootLun;
+    UINT8                          CurBootLun;
+
+    WantBootLun = (TargetSlot == TB710FU_SLOT_A) ? 1U : 2U;
+    if (!EFI_ERROR (gBS->LocateProtocol (&gTb710fuUfsBootLunProtocolGuid, NULL, (VOID **)&BootLunProto)) &&
+        (BootLunProto != NULL))
+    {
+      CurBootLun = 0;
+      if (EFI_ERROR (BootLunProto->GetBootLun (BootLunProto, &CurBootLun)) || (CurBootLun != WantBootLun)) {
+        Status = BootLunProto->SetBootLun (BootLunProto, WantBootLun);
+        if (EFI_ERROR (Status)) {
+          DEBUG ((DEBUG_ERROR, "Tb710fuSlot: 切 UFS Boot LUN=%u 失败 (%r)\n", WantBootLun, Status));
+          FreePool (Entries);
+          return Status;
+        }
         Changed++;
       }
     }
   }
 
   if (Changed == 0) {
-    DEBUG ((DEBUG_INFO, "Tb710fuSlot: 槽 %s 已是活动槽，无需写入\n", Tb710fuSlotName (TargetSlot)));
-    if (Result != NULL) {
-      Result->Changed        = FALSE;
-      Result->PartitionCount = Info.AbPartitionCount;
-    }
-    FreePool (Entries);
-    return EFI_SUCCESS;
-  }
-
-  if (DryRun) {
-    DEBUG ((DEBUG_INFO, "Tb710fuSlot: [演练] 将改动 %u 项，目标槽 %s\n", Changed, Tb710fuSlotName (TargetSlot)));
-    if (Result != NULL) {
-      Result->Changed        = TRUE;
-      Result->PartitionCount = Info.AbPartitionCount;
-    }
-    FreePool (Entries);
-    return EFI_SUCCESS;
-  }
-
-  Status = CommitGpt (DiskIo, BlockIo, &Primary, &Backup, Entries, EntriesSize);
-  if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_ERROR, "Tb710fuSlot: 写 GPT 失败 (%r)\n", Status));
+    DEBUG ((DEBUG_INFO, "Tb710fuSlot: 槽 %s 与 Boot LUN 已是目标状态，无需写入\n", Tb710fuSlotName (TargetSlot)));
   } else {
     DEBUG ((DEBUG_INFO, "Tb710fuSlot: 已切换 %u 项到槽 %s\n", Changed, Tb710fuSlotName (TargetSlot)));
   }
 
   if (Result != NULL) {
-    Result->Changed        = !EFI_ERROR (Status);
+    Result->Changed        = (Changed != 0);
     Result->PartitionCount = Info.AbPartitionCount;
     Result->DiskStartLba   = Primary.MyLBA;
   }

@@ -46,6 +46,7 @@
   gTb710fuTouchProtocolGuid         ## CONSUMES
   gTb710fuBatteryProtocolGuid       ## CONSUMES
   gTb710fuPanelPowerProtocolGuid    ## CONSUMES
+  gTb710fuUfsBootLunProtocolGuid    ## CONSUMES
   gQcomScmProtocolGuid              ## CONSUMES
 
 [Guids]

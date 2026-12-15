@@ -33,6 +33,7 @@
   gEfiBlockIoProtocolGuid
   gEfiDiskIoProtocolGuid
   gTb710fuUfsLun4ProtocolGuid
+  gTb710fuUfsBootLunProtocolGuid
 
 [Guids]
   gEfiPartTypeUnusedGuid

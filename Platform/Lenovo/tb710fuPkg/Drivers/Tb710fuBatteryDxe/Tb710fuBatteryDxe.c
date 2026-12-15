@@ -127,7 +127,10 @@ VoltageToPercent (
 **/
 STATIC
 EFI_STATUS
-Adc5ReadChannel (
+Adc5ReadChannelAt (
+  IN  UINT8   SdamSid,
+  IN  UINT16  Base,
+  IN  UINT8   TargetSid,
   IN  UINT8   Channel,
   OUT UINT16  *Code
   )
@@ -137,15 +140,10 @@ Adc5ReadChannel (
   UINT8       Value;
   UINTN       Index;
   UINTN       Poll;
-  UINT16      Base;
-  UINT8       Sid;
 
-  Base = (UINT16)PcdGet16 (PcdAdc5Base);
-  Sid  = (UINT8)PcdGet8 (PcdAdc5Sid);
-
-  // 1. 等 handshake ready
+  // 1. 等 handshake ready（PMK8550 SDAM @ 0x9000/0x9100）
   for (Poll = 0; Poll < 150; Poll++) {
-    if (!EFI_ERROR (Tb710fuPmicRead8 (Sid, (UINT16)(Base + ADC5_HS), &Value)) && (Value == ADC5_HS_READY)) {
+    if (!EFI_ERROR (Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + ADC5_HS), &Value)) && (Value == ADC5_HS_READY)) {
       break;
     }
     MicroSecondDelay (100);
@@ -154,14 +152,14 @@ Adc5ReadChannel (
     return EFI_TIMEOUT;
   }
 
-  // 2. 读回现有配置，保留校准/抽取/平均参数，只改 SID、请求位、定时器、通道
+  // 2. 读回现有配置，保留校准/抽取/平均参数，只改目标 PMIC SID、请求位、定时器、通道
   for (Index = 0; Index < ADC5_CONFIG_LEN; Index++) {
-    Status = Tb710fuPmicRead8 (Sid, (UINT16)(Base + ADC5_SID_REG + Index), &Config[Index]);
+    Status = Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + ADC5_SID_REG + Index), &Config[Index]);
     if (EFI_ERROR (Status)) {
       return Status;
     }
   }
-  Config[0] = Sid & 0x0F;
+  Config[0] = TargetSid & 0x0F;          // 被采样通道所属 PMIC SID（PM8550B = 7）
   Config[1] = 0x80;                      // CHAN_CONV_REQ
   Config[2] = 0x01;                      // TIME_IMMEDIATE
   Config[5] = Channel;                   // ADC_CH_SEL_CTL
@@ -172,33 +170,33 @@ Adc5ReadChannel (
   Config[6] &= 0x0F;
 
   // 3. 写配置（SPMI 单次最多 4 字节，分两段）
-  Status = Tb710fuPmicWrite16 (Sid, (UINT16)(Base + ADC5_SID_REG), (UINT16)(Config[0] | (Config[1] << 8)));
+  Status = Tb710fuPmicWrite16 (SdamSid, (UINT16)(Base + ADC5_SID_REG), (UINT16)(Config[0] | (Config[1] << 8)));
   if (EFI_ERROR (Status)) {
     return Status;
   }
-  Status = Tb710fuPmicWrite16 (Sid, (UINT16)(Base + ADC5_SID_REG + 2), (UINT16)(Config[2] | (Config[3] << 8)));
+  Status = Tb710fuPmicWrite16 (SdamSid, (UINT16)(Base + ADC5_SID_REG + 2), (UINT16)(Config[2] | (Config[3] << 8)));
   if (EFI_ERROR (Status)) {
     return Status;
   }
-  Status = Tb710fuPmicWrite16 (Sid, (UINT16)(Base + ADC5_SID_REG + 4), (UINT16)(Config[4] | (Config[5] << 8)));
+  Status = Tb710fuPmicWrite16 (SdamSid, (UINT16)(Base + ADC5_SID_REG + 4), (UINT16)(Config[4] | (Config[5] << 8)));
   if (EFI_ERROR (Status)) {
     return Status;
   }
-  Status = Tb710fuPmicWrite8 (Sid, (UINT16)(Base + ADC5_SID_REG + 6), Config[6]);
+  Status = Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + ADC5_SID_REG + 6), Config[6]);
   if (EFI_ERROR (Status)) {
     return Status;
   }
 
   // 4. 触发转换
   Value  = ADC5_CONV_REQ_BIT;
-  Status = Tb710fuPmicWrite8 (Sid, (UINT16)(Base + ADC5_CONV_REQ), Value);
+  Status = Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + ADC5_CONV_REQ), Value);
   if (EFI_ERROR (Status)) {
     return Status;
   }
 
   // 5. 轮询 EOC（最长 500 ms）
   for (Poll = 0; Poll < 500; Poll++) {
-    if (!EFI_ERROR (Tb710fuPmicRead8 (Sid, (UINT16)(Base + ADC5_STATUS1), &Value)) && ((Value & ADC5_STATUS1_EOC) != 0)) {
+    if (!EFI_ERROR (Tb710fuPmicRead8 (SdamSid, (UINT16)(Base + ADC5_STATUS1), &Value)) && ((Value & ADC5_STATUS1_EOC) != 0)) {
       break;
     }
     MicroSecondDelay (1000);
@@ -208,18 +206,41 @@ Adc5ReadChannel (
   }
 
   // 6. 读结果并清状态
-  Status = Tb710fuPmicRead16 (Sid, (UINT16)(Base + ADC5_DATA0), Code);
+  Status = Tb710fuPmicRead16 (SdamSid, (UINT16)(Base + ADC5_DATA0), Code);
   if (EFI_ERROR (Status)) {
     return Status;
   }
 
-  Value  = 0x01;
-  Tb710fuPmicWrite8 (Sid, (UINT16)(Base + ADC5_EOC_CLR), Value);
+  Value = 0x01;
+  (VOID)Tb710fuPmicWrite8 (SdamSid, (UINT16)(Base + ADC5_EOC_CLR), Value);
   return EFI_SUCCESS;
 }
 
+STATIC
+EFI_STATUS
+Adc5ReadChannel (
+  IN  UINT8   Channel,
+  OUT UINT16  *Code
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       SdamSid;
+  UINT8       TargetSid;
+  UINT16      Base;
+
+  SdamSid   = (UINT8)PcdGet8 (PcdAdc5Sid);
+  TargetSid = (UINT8)PcdGet8 (PcdPmicChargerSid);
+  Base      = (UINT16)PcdGet16 (PcdAdc5Base);
+
+  Status = Adc5ReadChannelAt (SdamSid, Base, TargetSid, Channel, Code);
+  if (EFI_ERROR (Status) && (Base == 0x9000U)) {
+    Status = Adc5ReadChannelAt (SdamSid, 0x9100U, TargetSid, Channel, Code);
+  }
+  return Status;
+}
+
 /**
-  ADC 原始码 -> 毫伏。PMIC5 Gen3 参考 1.875 V，vbat 通道预分压 1/3。
+  ADC 原始码 -> 毫伏。PM8550B VBAT_SNS 预分压 1/6，15 位满量程 0x8000 (1.875 V)。
 **/
 STATIC
 UINT32
@@ -227,7 +248,7 @@ AdcCodeToMillivolts (
   IN UINT16 Code
   )
 {
-  return (UINT32)(((UINT64)Code * 1875U * 3U) / 4096U);
+  return (UINT32)(((UINT64)Code * 1875U * 6U) / 32768U);
 }
 
 /**
@@ -441,7 +462,7 @@ BatteryGetDiag (
     UINT16       Code;
     UINT32       Mv;
     UINTN        ChIndex;
-    CONST UINT8  Chans[] = { ADC5_VBAT_CHGR, ADC5_VBAT_QBG, ADC5_VPH_PWR, 0x9D };
+    CONST UINT8  Chans[] = { ADC5_VBAT_CHGR, ADC5_VBAT_QBG, ADC5_VPH_PWR };
 
     Tb710fuPmicRead8 ((UINT8)PcdGet8 (PcdAdc5Sid), (UINT16)(PcdGet16 (PcdAdc5Base) + ADC5_HS), &Hs);
     Tb710fuPmicRead8 ((UINT8)PcdGet8 (PcdAdc5Sid), (UINT16)(PcdGet16 (PcdAdc5Base) + ADC5_STATUS1), &St);
@@ -454,7 +475,7 @@ BatteryGetDiag (
         Mv = AdcCodeToMillivolts (Code);
         Len += AsciiSPrint (
                  Text + Len, Capacity - Len,
-                 "ch 0x%02x: code=0x%04x -> %umV (1/3, 1.875V)\r\n",
+                 "ch 0x%02x: code=0x%04x -> %umV\r\n",
                  Chans[ChIndex], Code, Mv
                  );
       }

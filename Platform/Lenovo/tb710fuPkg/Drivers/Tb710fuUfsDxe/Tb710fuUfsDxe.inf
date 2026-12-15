@@ -38,6 +38,7 @@
   gEfiBlockIoProtocolGuid
   gEfiDevicePathProtocolGuid
   gTb710fuUfsLun4ProtocolGuid       ## PRODUCES
+  gTb710fuUfsBootLunProtocolGuid    ## PRODUCES
 
 [Guids]
   gEfiEventExitBootServicesGuid

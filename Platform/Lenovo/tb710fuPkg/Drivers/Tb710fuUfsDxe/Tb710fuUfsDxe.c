@@ -45,6 +45,7 @@
 #include <Protocol/BlockIo.h>
 #include <Protocol/DevicePath.h>
 
+#include "Protocol/Tb710fuUfsBootLun.h"
 #include "Tb710fuBoard.h"
 
 STATIC
@@ -413,6 +414,148 @@ UfsScsiCommand (
 
   return EFI_SUCCESS;
 }
+
+/**
+  发送 UFS Query Request UPIU 读写设备 Attribute（如 bBootLunEn = 0x00）。
+**/
+STATIC
+EFI_STATUS
+UfsQueryAttr (
+  IN     BOOLEAN  IsWrite,
+  IN     UINT8    AttrId,
+  IN OUT UINT8    *Value
+  )
+{
+  UINT8                Slot;
+  UINT8                *Desc;
+  UTP_TRD              *Trd;
+  UTP_QUERY_REQ_UPIU   *QueryReq;
+  UTP_QUERY_RESP_UPIU  *QueryResp;
+  UINT64               Deadline;
+
+  if ((mUfs == NULL) || (Value == NULL)) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Slot = (UINT8)(mUfs->NextSlot % mUfs->Nutrs);
+  mUfs->NextSlot++;
+  Desc = mUfs->CmdDesc + Slot * mUfs->CmdDescStride;
+  ZeroMem (Desc, mUfs->CmdDescStride);
+
+  Trd       = &mUfs->Trl[Slot];
+  ZeroMem (Trd, sizeof (UTP_TRD));
+  QueryReq  = (UTP_QUERY_REQ_UPIU *)Desc;
+  QueryResp = (UTP_QUERY_RESP_UPIU *)(Desc + 32);
+
+  QueryReq->TransCode    = 0x16;
+  QueryReq->TaskTag      = Slot;
+  QueryReq->QueryFunc    = IsWrite ? QUERY_FUNC_STD_WRITE_REQ : QUERY_FUNC_STD_READ_REQ;
+  QueryReq->Tsf.Opcode   = IsWrite ? UtpQueryFuncOpcodeWrAttr : UtpQueryFuncOpcodeRdAttr;
+  QueryReq->Tsf.DescId   = AttrId;
+  QueryReq->Tsf.Index    = 0;
+  QueryReq->Tsf.Selector = 0;
+  if (IsWrite) {
+    QueryReq->Tsf.Value = SwapBytes32 ((UINT32)(*Value));
+  }
+
+  Trd->Int    = UFS_INTERRUPT_COMMAND;
+  Trd->Dd     = UfsNoData;
+  Trd->Ct     = UFS_STORAGE_COMMAND_TYPE;
+  Trd->Ocs    = UFS_HC_TRD_OCS_INIT_VALUE;
+  Trd->UcdBa  = (UINT32)RShiftU64 ((UINT64)(UINTN)Desc, 7);
+  Trd->UcdBaU = (UINT32)RShiftU64 ((UINT64)(UINTN)Desc, 32);
+  Trd->RuL    = 14;
+  Trd->RuO    = 8;
+  Trd->PrdtL  = 0;
+  Trd->PrdtO  = 22;
+
+  WriteBackInvalidateDataCacheRange (Desc, mUfs->CmdDescStride);
+  WriteBackInvalidateDataCacheRange (Trd, sizeof (UTP_TRD));
+  MemoryFence ();
+
+  if ((UfsRead (UFS_HC_UTRLRSR_OFFSET) & UFS_HC_UTRLRSR) == 0) {
+    UfsWrite (UFS_HC_UTRLRSR_OFFSET, UFS_HC_UTRLRSR);
+  }
+  UfsWrite (UFS_HC_UTRLDBR_OFFSET, (UINT32)(BIT0 << Slot));
+
+  Deadline = 0;
+  while (Deadline < UFS_TIMEOUT_US) {
+    if ((UfsRead (UFS_HC_UTRLDBR_OFFSET) & (BIT0 << Slot)) == 0) {
+      break;
+    }
+    MicroSecondDelay (UFS_POLL_STEP_US);
+    Deadline += UFS_POLL_STEP_US;
+  }
+
+  if (Deadline >= UFS_TIMEOUT_US) {
+    UfsWrite (UFS_HC_UTRLCLR_OFFSET, ~(UINT32)(BIT0 << Slot));
+    return EFI_TIMEOUT;
+  }
+
+  InvalidateDataCacheRange (Desc, mUfs->CmdDescStride);
+  InvalidateDataCacheRange (mUfs->Trl, mUfs->Nutrs * sizeof (UTP_TRD));
+  MemoryFence ();
+
+  if ((Trd->Ocs != 0) || (QueryResp->QueryResp != UfsUtpQueryResponseSuccess)) {
+    return EFI_DEVICE_ERROR;
+  }
+
+  if (!IsWrite) {
+    *Value = (UINT8)(SwapBytes32 (QueryResp->Tsf.Value) & 0xFFU);
+  }
+  return EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+UfsGetBootLun (
+  IN  TB710FU_UFS_BOOT_LUN_PROTOCOL  *This,
+  OUT UINT8                          *BootLun
+  )
+{
+  (VOID)This;
+  return UfsQueryAttr (FALSE, 0x00, BootLun);
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+UfsSetBootLun (
+  IN  TB710FU_UFS_BOOT_LUN_PROTOCOL  *This,
+  IN  UINT8                          BootLun
+  )
+{
+  EFI_STATUS  Status;
+  UINT8       Val;
+  UINT8       Actual;
+
+  (VOID)This;
+  if ((BootLun != 1U) && (BootLun != 2U)) {
+    return EFI_INVALID_PARAMETER;
+  }
+  if ((mUfs == NULL) || !mUfs->AllowWrite) {
+    return EFI_WRITE_PROTECTED;
+  }
+
+  Val    = BootLun;
+  Status = UfsQueryAttr (TRUE, 0x00, &Val);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  Actual = 0;
+  Status = UfsQueryAttr (FALSE, 0x00, &Actual);
+  if (EFI_ERROR (Status) || (Actual != BootLun)) {
+    return EFI_DEVICE_ERROR;
+  }
+  return EFI_SUCCESS;
+}
+
+STATIC TB710FU_UFS_BOOT_LUN_PROTOCOL  mUfsBootLunProtocol = {
+  UfsGetBootLun,
+  UfsSetBootLun
+};
 
 /**
   发送 START STOP UNIT (PC=1 ACTIVE) 到 Well-Known LUN 0xD0，唤醒 ABL 休眠的 UFS 设备。
@@ -1144,11 +1287,13 @@ InitializeTb710fuUfs (
 
     (VOID)DevicePath;
     (VOID)Node;
-    Status = gBS->InstallProtocolInterface (
+    Status = gBS->InstallMultipleProtocolInterfaces (
                     &Dev->Handle,
                     &gTb710fuUfsLun4ProtocolGuid,
-                    EFI_NATIVE_INTERFACE,
-                    &Dev->BlockIo
+                    &Dev->BlockIo,
+                    &gTb710fuUfsBootLunProtocolGuid,
+                    &mUfsBootLunProtocol,
+                    NULL
                     );
     if (EFI_ERROR (Status)) {
       continue;

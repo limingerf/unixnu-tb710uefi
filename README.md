@@ -11,17 +11,17 @@
 
 | 项目 | 状态 |
 |---|---|
-| 全平台编译（CLANGPDB / AARCH64 / DEBUG） | ✅ 已产出 `Artifacts/SILICIUM_UEFI.fd`（3,145,728 字节，`0xA7100000`，SHA-256 `b0cdc54f...`） |
+| 全平台编译（CLANGPDB / AARCH64 / DEBUG） | ✅ 已产出 `Artifacts/SILICIUM_UEFI.fd`（3,145,728 字节，`0xA7100000`，SHA-256 `d3909a09...`） |
 | 中文界面（自绘点阵字库 + 局部脏矩形防闪烁重绘） | ✅ **已实机验证**（3200x2000 GOP，单菜单启动与 UniXNU/macOS 无缝交接） |
 | 显示（复用 ABL 扫描输出发布 GOP，3200x2000 / 32bpp） | ✅ **已实机验证** |
-| 电池 / 充电（PM8550B SPMI 只读，fail-closed） | ⚠️ 已编入；SID=7 来自主线 DTS，外设基址仍为推断，读不到时显示“不可用” |
+| 电池 / 电量（PMK8550 `SID 0 @ 0x9000` ADC5 Gen3 -> PM8550B `SID 7`） | ✅ **已实机验证**（`ch 0x94/0x8F` 实测 `4424 mV` / `100%`，与 `pmic-glink` 一致） |
 | 触控（NT36532 轮询，SPI4 `0x00A90000`） | ✅ **已实机验证**（`0x16` 就绪，单击选中 / 双击确认） |
 | 面板电源 / 背光（i2c6：AW37504 + SY7758 探测） | ✅ **已实机验证**（`backlight=1 id=0x63 bias=1 voutp=0x12 voutn=0x12`） |
 | 按键（SPMI 采样 + SimpleTextIn/InputEx） | ✅ **已实机验证**（音量键上下、电源键确认） |
-| UFS LUN 4 与 A/B 槽位识别（自写 UFSHCI + SMMU `SID 0x60` 直通 + `WLUN 0xD0` 唤醒） | ✅ **已实机验证**（实测 `slot active=1 count=2 ab_parts=14`，主/备 GPT CRC 校验与 Qualcomm `bit 50` 属性） |
+| UFS LUN 4 与 A/B 槽位识别（自写 UFSHCI + SMMU `SID 0x60` 直通 + `WLUN 0xD0` 唤醒） | ✅ **已实机验证**（实测 `slot active=1 count=2 ab_parts=14 boot_lun=2`，主/备 GPT CRC 校验与 UFS `bBootLunEn` 切换） |
 | USB CDC-ACM 串口（`VID 0x1209 / PID 0x0001`，`TB710FUUEFI001`） | ✅ **已实机验证**（双向交互、命令自动暂停倒计时、`ExitBootServices` 干净交接给 macOS `TB710FUCDC001`） |
 | 一键进入 EDL 9008（内联 QCOM SCM `0x01FD9000` bit 0 + `PSCI SYSTEM_RESET2`） | ✅ **已实机验证**（菜单触控与串口 `edl` 命令均实测直进 9008） |
-| 双系统切换（Qualcomm GPT `bit 50` SLOT_ACTIVE + 非活动槽 TypeGUID 交换 + 安卓侧模块闭环） | ✅ UFS 读/识别与 GPT 逻辑已实机验证；完整双槽切换闭环请结合 `Android/ksu-module/` 使用 |
+| 双系统切换与重设槽位（Qualcomm `0x3F`/`0x3A`/`0x04`/`0x00` + TypeGUID 互换 + `bBootLunEn` + 清 BCB） | ✅ **已实机验证**（菜单「启动安卓」「重设 A/B 槽位」与串口 `resetslot` 均已实测通过） |
 
 > 说明：以上标为“**已实机验证**”的功能均已在 **TB710FU（SM8650Q-AB，`boot_b`）** 真机上完成端到端实测。
 > 首次刷机前仍建议确认 EDL（9008）可用并做好分区备份，详见“风险与已知限制”。
