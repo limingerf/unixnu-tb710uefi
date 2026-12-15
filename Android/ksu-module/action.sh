@@ -15,6 +15,36 @@ MARKER=tb710fu-unixnu
 
 log() { echo "$(date '+%m-%d %H:%M:%S') $*" >>"$LOG"; }
 
+get_active_slot() {
+  if [ -x "$BOOTCTL" ]; then
+    slot=$("$BOOTCTL" get-current-slot 2>/dev/null) && [ -n "$slot" ] && { echo "$slot"; return 0; }
+  fi
+  if command -v service >/dev/null 2>&1; then
+    out=$(service call android.hardware.boot.IBootControl/default 1 2>/dev/null) || return 1
+    set -- $out
+    [ "$3" = "00000000" ] || return 1
+    case "$4" in
+      00000000) echo 0; return 0 ;;
+      00000001) echo 1; return 0 ;;
+    esac
+  fi
+  return 1
+}
+
+set_active_slot() {
+  if [ -x "$BOOTCTL" ] && "$BOOTCTL" get-current-slot >/dev/null 2>&1; then
+    "$BOOTCTL" set-active-boot-slot "$1"
+    return $?
+  fi
+  if command -v service >/dev/null 2>&1; then
+    out=$(service call android.hardware.boot.IBootControl/default 9 i32 "$1" 2>/dev/null) || return 1
+    set -- $out
+    [ "$3" = "00000000" ]
+    return $?
+  fi
+  return 1
+}
+
 mkdir -p "$FLAG_DIR" 2>/dev/null
 
 CUR=$(getprop ro.boot.slot_suffix)
@@ -34,8 +64,6 @@ else
   exit 0
 fi
 
-[ -x "$BOOTCTL" ] || { echo "! 模块内缺少 bootctl"; exit 1; }
-
 PART=/dev/block/by-name/boot$UEFI
 [ -e "$PART" ] || { echo "! 找不到 $PART"; exit 1; }
 SIG=0
@@ -45,8 +73,8 @@ dd if="$PART" bs=1048576 count=8 2>/dev/null | grep -aq "$MARKER" && SIG=1
 [ "$SIG" = 1 ] || { echo "! $PART 既不是 FV 也不是 PE，判定不是本项目的 UniXNU 固件"; exit 1; }
 
 echo "- 当前槽位 $CUR，UEFI 槽 $UEFI"
-if "$BOOTCTL" set-active-boot-slot "$TARGET"; then
-  CHK=$("$BOOTCTL" get-current-slot 2>/dev/null)
+if set_active_slot "$TARGET"; then
+  CHK=$(get_active_slot 2>/dev/null)
   if [ "$CHK" = "$TARGET" ]; then
     log "action: set-active-boot-slot $TARGET 成功"
     echo "- 已指向 UEFI 槽，重启即进入菜单"

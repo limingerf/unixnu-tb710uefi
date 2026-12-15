@@ -20,6 +20,36 @@ BOOTCTL=$MODDIR/bootctl
 
 log() { echo "$(date '+%m-%d %H:%M:%S') $*" >>"$LOG"; }
 
+get_active_slot() {
+  if [ -x "$BOOTCTL" ]; then
+    slot=$("$BOOTCTL" get-current-slot 2>/dev/null) && [ -n "$slot" ] && { echo "$slot"; return 0; }
+  fi
+  if command -v service >/dev/null 2>&1; then
+    out=$(service call android.hardware.boot.IBootControl/default 1 2>/dev/null) || return 1
+    set -- $out
+    [ "$3" = "00000000" ] || return 1
+    case "$4" in
+      00000000) echo 0; return 0 ;;
+      00000001) echo 1; return 0 ;;
+    esac
+  fi
+  return 1
+}
+
+set_active_slot() {
+  if [ -x "$BOOTCTL" ] && "$BOOTCTL" get-current-slot >/dev/null 2>&1; then
+    "$BOOTCTL" set-active-boot-slot "$1"
+    return $?
+  fi
+  if command -v service >/dev/null 2>&1; then
+    out=$(service call android.hardware.boot.IBootControl/default 9 i32 "$1" 2>/dev/null) || return 1
+    set -- $out
+    [ "$3" = "00000000" ]
+    return $?
+  fi
+  return 1
+}
+
 # 等待开机完成（最多 180 秒），避免和 OTA/首次启动的槽位写入打架
 i=0
 while [ "$(getprop sys.boot_completed)" != "1" ]; do
@@ -32,7 +62,6 @@ done
 sleep 20
 
 [ -f "$DISABLE" ] && { log "disabled 标志存在，跳过"; exit 0; }
-[ -x "$BOOTCTL" ] || { log "缺少可执行的 bootctl，跳过"; exit 0; }
 
 CUR=$(getprop ro.boot.slot_suffix)
 case "$CUR" in
@@ -55,12 +84,12 @@ dd if="$PART" bs=1048576 count=8 2>/dev/null | grep -aq "$MARKER" && SIG=1
 [ "$SIG" = 1 ] || { log "$PART 既不是 FV 也不是 PE，判定不是 UniXNU 固件，跳过"; exit 0; }
 
 # 已经指向 UEFI 槽就不用重复写
-NOW=$("$BOOTCTL" get-current-slot 2>/dev/null)
+NOW=$(get_active_slot 2>/dev/null) || { log "无法访问 bootctl 或 AIDL IBootControl HAL，跳过"; exit 0; }
 [ "$NOW" = "$TARGET" ] && { log "活动槽已是 $TARGET，无需处理"; exit 0; }
 
 log "切换活动槽：$CUR -> $UEFI (slot $TARGET)"
-if "$BOOTCTL" set-active-boot-slot "$TARGET"; then
-  CHK=$("$BOOTCTL" get-current-slot 2>/dev/null)
+if set_active_slot "$TARGET"; then
+  CHK=$(get_active_slot 2>/dev/null)
   if [ "$CHK" = "$TARGET" ]; then
     log "完成，下次重启进入 UEFI 菜单"
   else
