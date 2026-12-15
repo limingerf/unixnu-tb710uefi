@@ -96,7 +96,6 @@ STATIC UINTN    mDefaultIndex;
 STATIC TB710FU_MENU_ACTION mDefaultAction;
 STATIC UINT8    mSerialLine[64];
 STATIC UINTN    mSerialLineLen;
-STATIC EFI_EVENT mSerialTimer;
 STATIC BOOLEAN  mSerialPolling;
 
 STATIC VOID SerialPrint (IN CHAR8 *Text);
@@ -201,93 +200,6 @@ FrameRect (
 }
 
 STATIC
-UINT32
-DecodeUtf8 (
-  IN  CONST CHAR8  *Text,
-  OUT UINT32       *Consumed
-  )
-{
-  UINT8 Lead = (UINT8)Text[0];
-
-  if (Lead < 0x80) {
-    *Consumed = 1;
-    return Lead;
-  }
-  if ((Lead & 0xE0) == 0xC0) {
-    *Consumed = 2;
-    return ((UINT32)(Lead & 0x1F) << 6) | ((UINT32)Text[1] & 0x3F);
-  }
-  if ((Lead & 0xF0) == 0xE0) {
-    *Consumed = 3;
-    return ((UINT32)(Lead & 0x0F) << 12) | (((UINT32)Text[1] & 0x3F) << 6) | ((UINT32)Text[2] & 0x3F);
-  }
-  if ((Lead & 0xF8) == 0xF0) {
-    *Consumed = 4;
-    return ((UINT32)(Lead & 0x07) << 18) | (((UINT32)Text[1] & 0x3F) << 12) |
-           (((UINT32)Text[2] & 0x3F) << 6) | ((UINT32)Text[3] & 0x3F);
-  }
-
-  *Consumed = 1;
-  return '?';
-}
-
-STATIC
-BOOLEAN
-Utf16ToUtf8 (
-  IN  CONST CHAR16  *Text,
-  OUT CHAR8         *Out,
-  IN  UINTN         OutSize
-  )
-{
-  UINTN   Index;
-  UINTN   Pos;
-
-  Pos = 0;
-  for (Index = 0; Text[Index] != 0; Index++) {
-    UINT32 Code = Text[Index];
-
-    if ((Code >= 0xD800) && (Code <= 0xDBFF) && (Text[Index + 1] != 0)) {
-      Code = 0x10000 + ((Code - 0xD800) << 10) + (((UINT32)Text[Index + 1] - 0xDC00) & 0x3FF);
-      Index++;
-    }
-
-    if (Code < 0x80) {
-      if (Pos + 1 >= OutSize) {
-        return FALSE;
-      }
-      Out[Pos++] = (CHAR8)Code;
-    } else if (Code < 0x800) {
-      if (Pos + 2 >= OutSize) {
-        return FALSE;
-      }
-      Out[Pos++] = (CHAR8)(0xC0 | (Code >> 6));
-      Out[Pos++] = (CHAR8)(0x80 | (Code & 0x3F));
-    } else if (Code < 0x10000) {
-      if (Pos + 3 >= OutSize) {
-        return FALSE;
-      }
-      Out[Pos++] = (CHAR8)(0xE0 | (Code >> 12));
-      Out[Pos++] = (CHAR8)(0x80 | ((Code >> 6) & 0x3F));
-      Out[Pos++] = (CHAR8)(0x80 | (Code & 0x3F));
-    } else {
-      if (Pos + 4 >= OutSize) {
-        return FALSE;
-      }
-      Out[Pos++] = (CHAR8)(0xF0 | (Code >> 18));
-      Out[Pos++] = (CHAR8)(0x80 | ((Code >> 12) & 0x3F));
-      Out[Pos++] = (CHAR8)(0x80 | ((Code >> 6) & 0x3F));
-      Out[Pos++] = (CHAR8)(0x80 | (Code & 0x3F));
-    }
-  }
-
-  if (Pos >= OutSize) {
-    return FALSE;
-  }
-  Out[Pos] = 0;
-  return TRUE;
-}
-
-STATIC
 CONST TB710FU_GLYPH *
 FindGlyph (
   IN CONST TB710FU_GLYPH  *Table,
@@ -332,11 +244,17 @@ DrawGlyph (
 
   RowBytes = (Glyph->Width + 7) / 8;
   for (Row = 0; Row < Glyph->Height; Row++) {
-    UINT32 Yy = Y + (UINT32)(Glyph->BearingY) + Row;
+    INT32       Py   = (INT32)Y + (INT32)Glyph->BearingY + (INT32)Row;
     CONST UINT8 *Line = Bitmap + Glyph->BitmapOffset + Row * RowBytes;
+    if (Py < 0) {
+      continue;
+    }
     for (Col = 0; Col < Glyph->Width; Col++) {
       if ((Line[Col / 8] & (0x80 >> (Col % 8))) != 0) {
-        PutPixel (X + (UINT32)Glyph->BearingX + Col, Yy, Color);
+        INT32 Px = (INT32)X + (INT32)Glyph->BearingX + (INT32)Col;
+        if (Px >= 0) {
+          PutPixel ((UINT32)Px, (UINT32)Py, Color);
+        }
       }
     }
   }
@@ -349,29 +267,71 @@ typedef enum {
 
 STATIC
 UINT32
+NextCodepoint (
+  IN     CONST CHAR16  *Text,
+  IN OUT UINTN         *Index
+  )
+{
+  UINT32  Code;
+
+  Code = Text[*Index];
+  (*Index)++;
+  if ((Code >= 0xD800U) && (Code <= 0xDBFFU) && (Text[*Index] != 0)) {
+    UINT32  Low = Text[*Index];
+    if ((Low >= 0xDC00U) && (Low <= 0xDFFFU)) {
+      Code = 0x10000U + ((Code - 0xD800U) << 10) + (Low - 0xDC00U);
+      (*Index)++;
+    }
+  }
+  return Code;
+}
+
+STATIC
+UINT32
+WhitespaceAdvance (
+  IN UINT32     Code,
+  IN FONT_KIND  Kind
+  )
+{
+  if ((Code == 0x0020U) || (Code == 0x00A0U)) {
+    return (Kind == FONT_TITLE) ? 20U : 12U;
+  }
+  if (Code == 0x3000U) {
+    return (Kind == FONT_TITLE) ? 60U : 34U;
+  }
+  if (Code == 0x0009U) {
+    return (Kind == FONT_TITLE) ? 80U : 48U;
+  }
+  return 0;
+}
+
+STATIC
+UINT32
 TextWidth (
   IN CONST CHAR16  *Text,
   IN FONT_KIND     Kind
   )
 {
-  CHAR8  Buffer[256];
-  UINTN  Pos;
-  UINT32 Total;
+  UINTN   Index;
+  UINT32  Total;
 
-  if (!Utf16ToUtf8 (Text, Buffer, sizeof (Buffer))) {
+  if (Text == NULL) {
     return 0;
   }
 
   Total = 0;
-  Pos   = 0;
-  while (Buffer[Pos] != 0) {
-    UINT32 Consumed;
-    UINT32 Code = DecodeUtf8 (Buffer + Pos, &Consumed);
+  Index = 0;
+  while (Text[Index] != 0) {
+    UINT32  Code = NextCodepoint (Text, &Index);
+    UINT32  Ws   = WhitespaceAdvance (Code, Kind);
+    if (Ws != 0) {
+      Total += Ws;
+      continue;
+    }
     CONST TB710FU_GLYPH *Glyph = (Kind == FONT_TITLE)
                                  ? FindGlyph (gTb710fuFontTitle, TB710FU_FONT_TITLE_COUNT, Code)
                                  : FindGlyph (gTb710fuFontBody, TB710FU_FONT_BODY_COUNT, Code);
-    Pos += Consumed;
-    Total += (Glyph != NULL) ? Glyph->Advance : (Kind == FONT_TITLE ? 30 : 18);
+    Total += (Glyph != NULL) ? Glyph->Advance : (Kind == FONT_TITLE ? 30 : 20);
   }
 
   return Total;
@@ -387,20 +347,22 @@ DrawText (
   IN FONT_KIND     Kind
   )
 {
-  CHAR8  Buffer[256];
-  UINTN  Pos;
-  UINT32 PenX;
+  UINTN   Index;
+  UINT32  PenX;
 
-  if (!Utf16ToUtf8 (Text, Buffer, sizeof (Buffer))) {
+  if (Text == NULL) {
     return;
   }
 
-  PenX = X;
-  Pos  = 0;
-  while (Buffer[Pos] != 0) {
-    UINT32 Consumed;
-    UINT32 Code = DecodeUtf8 (Buffer + Pos, &Consumed);
-    Pos += Consumed;
+  PenX  = X;
+  Index = 0;
+  while (Text[Index] != 0) {
+    UINT32  Code = NextCodepoint (Text, &Index);
+    UINT32  Ws   = WhitespaceAdvance (Code, Kind);
+    if (Ws != 0) {
+      PenX += Ws;
+      continue;
+    }
 
     if (Kind == FONT_TITLE) {
       CONST TB710FU_GLYPH *Glyph = FindGlyph (gTb710fuFontTitle, TB710FU_FONT_TITLE_COUNT, Code);
@@ -515,38 +477,49 @@ DrawHeader (
 
 STATIC
 VOID
-DrawLeftPanel (
-  IN UINTN  Selected
+DrawMenuItem (
+  IN UINTN    Index,
+  IN BOOLEAN  Hot
   )
 {
-  UINTN   Index;
   UINT32  X;
   UINT32  Y;
   UINT32  ItemW;
   UINT32  ItemH;
-  UINT32  Gap;
+
+  if (Index >= mItemCount) {
+    return;
+  }
 
   X     = LAYOUT_MARGIN;
   ItemW = LAYOUT_LEFT_W;
   ItemH = MenuItemHeight ();
-  Gap   = LAYOUT_ITEM_GAP;
+  Y     = 220 + (UINT32)Index * (ItemH + LAYOUT_ITEM_GAP);
+
+  if (Hot) {
+    FillRect (X, Y, ItemW, ItemH, COLOR_ACCENT_D);
+    FillRect (X, Y, 12, ItemH, COLOR_ACCENT);
+    FrameRect (X, Y, ItemW, ItemH, 3, COLOR_ACCENT);
+    DrawText (mItems[Index].Title, X + 60, Y + 26, COLOR_TEXT, FONT_TITLE);
+    DrawText (mItems[Index].Sub, X + 60, Y + ItemH - 56, COLOR_TEXT, FONT_BODY);
+  } else {
+    FillRect (X, Y, ItemW, ItemH, COLOR_PANEL);
+    FrameRect (X, Y, ItemW, ItemH, 2, COLOR_BORDER);
+    DrawText (mItems[Index].Title, X + 60, Y + 26, COLOR_TEXT, FONT_TITLE);
+    DrawText (mItems[Index].Sub, X + 60, Y + ItemH - 56, COLOR_DIM, FONT_BODY);
+  }
+}
+
+STATIC
+VOID
+DrawLeftPanel (
+  IN UINTN  Selected
+  )
+{
+  UINTN  Index;
 
   for (Index = 0; Index < mItemCount; Index++) {
-    BOOLEAN Hot = (Index == Selected);
-    Y = 220 + (UINT32)Index * (ItemH + Gap);
-
-    if (Hot) {
-      FillRect (X, Y, ItemW, ItemH, COLOR_ACCENT_D);
-      FillRect (X, Y, 12, ItemH, COLOR_ACCENT);
-      FrameRect (X, Y, ItemW, ItemH, 3, COLOR_ACCENT);
-      DrawText (mItems[Index].Title, X + 60, Y + 26, COLOR_TEXT, FONT_TITLE);
-      DrawText (mItems[Index].Sub, X + 60, Y + ItemH - 56, COLOR_TEXT, FONT_BODY);
-    } else {
-      FillRect (X, Y, ItemW, ItemH, COLOR_PANEL);
-      FrameRect (X, Y, ItemW, ItemH, 2, COLOR_BORDER);
-      DrawText (mItems[Index].Title, X + 60, Y + 26, COLOR_TEXT, FONT_TITLE);
-      DrawText (mItems[Index].Sub, X + 60, Y + ItemH - 56, COLOR_DIM, FONT_BODY);
-    }
+    DrawMenuItem (Index, Index == Selected);
   }
 }
 
@@ -602,7 +575,17 @@ DrawRightPanel (
     StatusLine (X + 40, Y, L"检测到 A/B 分区", Buffer, COLOR_TEXT);
     Y += LineH;
   } else {
-    StatusLine (X + 40, Y, L"槽位", L"未找到 A/B 分区表", COLOR_WARN);
+    CHAR8  UfsDiag[48];
+    UINTN  DiagSize = sizeof (UfsDiag);
+    if ((gRT != NULL) &&
+        !EFI_ERROR (gRT->GetVariable (L"Tb710fuDiagUfs", &gTb710fuPkgTokenSpaceGuid, NULL, &DiagSize, UfsDiag)))
+    {
+      UfsDiag[sizeof (UfsDiag) - 1] = '\0';
+      UnicodeSPrint (Buffer, sizeof (Buffer), L"未找到 A/B (%a)", UfsDiag);
+      StatusLine (X + 40, Y, L"槽位", Buffer, COLOR_WARN);
+    } else {
+      StatusLine (X + 40, Y, L"槽位", L"未找到 A/B 分区表", COLOR_WARN);
+    }
     Y += LineH;
   }
 
@@ -613,10 +596,13 @@ DrawRightPanel (
   Y += LineH;
 
   if (mTouch != NULL) {
+    TB710FU_TOUCH_STATE  TouchProbe;
+    EFI_STATUS           TouchStatus;
+    TouchStatus = mTouch->Poll (mTouch, &TouchProbe);
     UnicodeSPrint (Buffer, sizeof (Buffer), L"%s · %s",
                    (mTouch->ControllerName != NULL) ? mTouch->ControllerName : L"未知控制器",
                    (mTouch->FirmwareName != NULL) ? mTouch->FirmwareName : L"固件未知");
-    StatusLine (X + 40, Y, L"触控", Buffer, COLOR_OK);
+    StatusLine (X + 40, Y, L"触控", Buffer, EFI_ERROR (TouchStatus) ? COLOR_WARN : COLOR_OK);
   } else {
     StatusLine (X + 40, Y, L"触控", L"未检测到控制器", COLOR_WARN);
   }
@@ -626,8 +612,21 @@ DrawRightPanel (
               (mKeys != NULL) ? COLOR_OK : COLOR_WARN);
   Y += LineH;
 
-  StatusLine (X + 40, Y, L"USB 串口", (mSerial != NULL) ? L"已注册 CDC-ACM" : L"未启用",
-              (mSerial != NULL) ? COLOR_OK : COLOR_DIM);
+  if (mSerial != NULL) {
+    StatusLine (X + 40, Y, L"USB 串口", L"已注册 CDC-ACM", COLOR_OK);
+  } else {
+    CHAR8  CdcDiag[48];
+    UINTN  DiagSize = sizeof (CdcDiag);
+    if ((gRT != NULL) &&
+        !EFI_ERROR (gRT->GetVariable (L"Tb710fuDiagCdc", &gTb710fuPkgTokenSpaceGuid, NULL, &DiagSize, CdcDiag)))
+    {
+      CdcDiag[sizeof (CdcDiag) - 1] = '\0';
+      UnicodeSPrint (Buffer, sizeof (Buffer), L"未启用 (%a)", CdcDiag);
+      StatusLine (X + 40, Y, L"USB 串口", Buffer, COLOR_WARN);
+    } else {
+      StatusLine (X + 40, Y, L"USB 串口", L"未启用", COLOR_DIM);
+    }
+  }
   Y += LineH;
 
   Y += 12;
@@ -635,7 +634,7 @@ DrawRightPanel (
   Y += 50;
   DrawText (L"音量键上下移动，电源键确认；", X + 40, Y, COLOR_DIM, FONT_BODY);
   Y += 46;
-  DrawText (L"或直接点按屏幕上的条目。", X + 40, Y, COLOR_DIM, FONT_BODY);
+  DrawText (L"或触屏单击选中、再点同一项确认。", X + 40, Y, COLOR_DIM, FONT_BODY);
 
   //
   // 右下角版本信息
@@ -664,26 +663,6 @@ TimeoutLeft (
 }
 
 STATIC
-UINTN
-ResolveDefaultIndex (
-  VOID
-  )
-{
-  UINTN  Index;
-
-  if (mMenuConfig.DefaultId[0] != '\0') {
-    for (Index = 0; Index < mItemCount; Index++) {
-      if (AsciiStrCmp (mItems[Index].Id, mMenuConfig.DefaultId) == 0) {
-        return Index;
-      }
-    }
-    DEBUG ((DEBUG_WARN, "Tb710fuMenu: default=%a 没有匹配项，回退第一项\n",
-            mMenuConfig.DefaultId));
-  }
-  return 0;
-}
-
-STATIC
 VOID
 DrawFooter (
   IN UINT32 SecondsLeft
@@ -694,7 +673,7 @@ DrawFooter (
   FillRect (0, mHeight - 90, mWidth, 90, COLOR_PANEL);
   FillRect (0, mHeight - 90, mWidth, 3, COLOR_ACCENT_D);
 
-  DrawText (L"音量上/下：移动选择　电源键：确认　触屏：点选", LAYOUT_MARGIN, mHeight - 62, COLOR_DIM, FONT_BODY);
+  DrawText (L"音量上/下：移动选择　电源键：确认　触屏：单击选中 / 双击确认", LAYOUT_MARGIN, mHeight - 62, COLOR_DIM, FONT_BODY);
 
   if (SecondsLeft != 0xFFFFFFFF) {
     if (mDefaultAction == ACTION_PERMANENT) {
@@ -1070,50 +1049,94 @@ BootToRecoveryA (
 }
 
 STATIC
+INT64
+MenuSmc4 (
+  IN  UINT64  Fn,
+  IN  UINT64  A1,
+  IN  UINT64  A2,
+  IN  UINT64  A3,
+  OUT UINT64  *R1 OPTIONAL
+  )
+{
+  register UINT64  X0 __asm__ ("x0") = Fn;
+  register UINT64  X1 __asm__ ("x1") = A1;
+  register UINT64  X2 __asm__ ("x2") = A2;
+  register UINT64  X3 __asm__ ("x3") = A3;
+  register UINT64  X4 __asm__ ("x4") = 0;
+  register UINT64  X5 __asm__ ("x5") = 0;
+  register UINT64  X6 __asm__ ("x6") = 0;
+  register UINT64  X7 __asm__ ("x7") = 0;
+
+  __asm__ volatile (
+    "smc #0"
+    : "+r" (X0), "+r" (X1), "+r" (X2), "+r" (X3),
+      "+r" (X4), "+r" (X5), "+r" (X6), "+r" (X7)
+    :
+    : "memory"
+  );
+  if (R1 != NULL) {
+    *R1 = X1;
+  }
+  return (INT64)X0;
+}
+
+STATIC
+VOID
+MenuPsciColdReset (
+  VOID
+  )
+{
+  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+  (VOID)MenuSmc4 (0x84000009ULL, 0, 0, 0, NULL);
+}
+
+STATIC
 EFI_STATUS
 BootToEdl (
   VOID
   )
 {
-  QCOM_SCM_PROTOCOL  *Scm;
-  UINT64             Parameters[SCM_MAX_NUM_PARAMETERS];
-  UINT64             Results[SCM_MAX_NUM_RESULTS];
-  EFI_STATUS         Status;
+  UINT64  OldVal;
+  UINT64  NewVal;
+  UINT64  ReadFn;
+  UINT64  WriteFn;
+  UINT32  Want;
+  INT64   Rc;
+  INT64   Wrc;
+  INT64   Rrc;
 
-  // APPS_DLOAD_MAGIC：与 LK reset_crashdump() 写 TZ_FORCE_DLOAD 的 magic 一致
-  ZeroMem (Parameters, sizeof (Parameters));
-  Parameters[0] = 0x10;
-  ZeroMem (Results, sizeof (Results));
-
-  Status = gBS->LocateProtocol (&gQcomScmProtocolGuid, NULL, (VOID **)&Scm);
-  if (EFI_ERROR (Status) || (Scm == NULL) || (Scm->ScmSipSysCall == NULL)) {
-    DrawToast (L"SCM 协议不可用，无法强制进入 EDL", COLOR_DANGER);
-    gBS->Stall (3000000);
-    return EFI_NOT_FOUND;
+  // 直接通过 QCOM_SCM_SVC_IO (0x05) 写 TCSR_BOOT_MISC_DETECT (0x01FD9000) bit0，
+  // 不依赖闭源 QCOM_SCM_PROTOCOL；实机验证配合 PSCI SYSTEM_RESET2 可稳定进 9008。
+  OldVal  = 0;
+  NewVal  = 0;
+  ReadFn  = 0xC2000501ULL;
+  WriteFn = 0xC2000502ULL;
+  Rc      = MenuSmc4 (ReadFn, 1ULL, 0x01FD9000ULL, 0, &OldVal);
+  if (Rc != 0) {
+    ReadFn  = 0x82000501ULL;
+    WriteFn = 0x82000502ULL;
+    Rc      = MenuSmc4 (ReadFn, 1ULL, 0x01FD9000ULL, 0, &OldVal);
   }
-
-  DrawToast (L"正在通过 SCM 强制进入 EDL", COLOR_WARN);
-  gBS->Stall (500000);
-  Status = Scm->ScmSipSysCall (
-                   Scm,
-                   TZ_FORCE_DLOAD_ID,
-                   TZ_FORCE_DLOAD_ID_PARAM_ID,
-                   Parameters,
-                   Results
-                   );
-  if (EFI_ERROR (Status)) {
-    //
-    // 本固件链接 ArmPsciResetSystemLib：ResetPlatformSpecific() 直接 ResetCold()，
-    // 忽略 "EDL" 数据。这里不能假装平台复位可用，否则只会普通重启。
-    //
+  if (Rc != 0) {
     DrawToast (L"SCM 拒绝 EDL 请求，留在菜单", COLOR_DANGER);
     gBS->Stall (3000000);
-    return Status;
+    return EFI_DEVICE_ERROR;
+  }
+
+  Want = (UINT32)((OldVal & ~1ULL) | 1ULL);
+  Wrc  = MenuSmc4 (WriteFn, 2ULL, 0x01FD9000ULL, (UINT64)Want, NULL);
+  Rrc  = MenuSmc4 (ReadFn, 1ULL, 0x01FD9000ULL, 0, &NewVal);
+  if ((Wrc != 0) || (Rrc != 0) || ((NewVal & 1ULL) == 0)) {
+    DrawToast (L"SCM 拒绝 EDL 请求，留在菜单", COLOR_DANGER);
+    gBS->Stall (3000000);
+    return EFI_DEVICE_ERROR;
   }
 
   DrawToast (L"EDL 已置位，重启进入 9008", COLOR_OK);
-  gBS->Stall (1200000);
-  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+  gBS->Stall (800000);
+  (VOID)MenuSmc4 (0xC4000012ULL, 0x80000000ULL, 1ULL, 0, NULL);
+  (VOID)MenuSmc4 (0xC4000012ULL, 0x80000001ULL, 1ULL, 0, NULL);
+  MenuPsciColdReset ();
   return EFI_SUCCESS;
 }
 
@@ -1156,14 +1179,17 @@ SerialDispatch (
 STATIC
 VOID
 SerialPoll (
-  VOID
+  OUT BOOLEAN  *HandledCommand OPTIONAL
   )
 {
   UINT8       Ch;
   UINTN       Size;
 
-  // 主循环和 10 ms 定时器都会调用本函数；派发命令可能阻塞数秒，
-  // 必须防止定时器在派发途中重入，把同一条命令拆成两次处理。
+  if (HandledCommand != NULL) {
+    *HandledCommand = FALSE;
+  }
+
+  // 主循环调用，派发命令可能阻塞数秒，防止重入。
   if ((mSerial == NULL) || mSerialPolling) {
     return;
   }
@@ -1179,6 +1205,9 @@ SerialPoll (
         mSerialLine[mSerialLineLen] = '\0';
         SerialDispatch ((CHAR8 *)mSerialLine);
         mSerialLineLen = 0;
+        if (HandledCommand != NULL) {
+          *HandledCommand = TRUE;
+        }
       }
     } else if ((Ch == 0x08) || (Ch == 0x7F)) {
       if (mSerialLineLen > 0) {
@@ -1190,53 +1219,6 @@ SerialPoll (
   }
 
   mSerialPolling = FALSE;
-}
-
-/**
-  菜单隐藏时不能直接 return 让 CDC 命令失效。
-  这里注册一个 10ms 周期定时事件，让 BDS 继续启动后串口仍能收命令。
-**/
-STATIC
-VOID
-EFIAPI
-SerialTimerNotify (
-  IN EFI_EVENT  Event,
-  IN VOID       *Context
-  )
-{
-  SerialPoll ();
-}
-
-STATIC
-VOID
-StartSerialBackground (
-  VOID
-  )
-{
-  EFI_STATUS  Status;
-
-  if (mSerial == NULL) {
-    return;
-  }
-
-  Status = gBS->CreateEvent (
-                  EVT_TIMER | EVT_NOTIFY_SIGNAL,
-                  TPL_CALLBACK,
-                  SerialTimerNotify,
-                  NULL,
-                  &mSerialTimer
-                  );
-  if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_WARN, "Tb710fuMenu: CDC 后台事件创建失败 (%r)\n", Status));
-    return;
-  }
-
-  Status = gBS->SetTimer (mSerialTimer, TimerPeriodic, 100000);   // 10 ms
-  if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_WARN, "Tb710fuMenu: CDC 后台定时器启动失败 (%r)\n", Status));
-    gBS->CloseEvent (mSerialTimer);
-    mSerialTimer = NULL;
-  }
 }
 
 STATIC
@@ -1305,10 +1287,11 @@ ExecuteAction (
       DoCdcTest ();
       return EFI_SUCCESS;
     case ACTION_REBOOT:
-      gRT->ResetSystem (EfiResetWarm, EFI_SUCCESS, 0, NULL);
+      MenuPsciColdReset ();
       return EFI_SUCCESS;
     case ACTION_SHUTDOWN:
       gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
+      (VOID)MenuSmc4 (0x84000008ULL, 0, 0, 0, NULL);
       return EFI_SUCCESS;
     default:
       return EFI_UNSUPPORTED;
@@ -1366,6 +1349,16 @@ DoCdcTest (
   }
   SerialPrint (Buffer);
   (VOID)Len;
+
+  if (!mSlotOk && (gRT != NULL)) {
+    CHAR8  UfsDiag[64];
+    UINTN  DiagSize = sizeof (UfsDiag);
+    if (!EFI_ERROR (gRT->GetVariable (L"Tb710fuDiagUfs", &gTb710fuPkgTokenSpaceGuid, NULL, &DiagSize, UfsDiag))) {
+      UfsDiag[sizeof (UfsDiag) - 1] = '\0';
+      AsciiSPrint (Buffer, sizeof (Buffer), "ufs_diag: %a\r\n", UfsDiag);
+      SerialPrint (Buffer);
+    }
+  }
 
   if (mPanelPower != NULL) {
     Size   = sizeof (Buffer);
@@ -1481,7 +1474,6 @@ UefiMain (
   Status = InitGraphics ();
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "Tb710fuMenu: 显示不可用 (%r)，直接放行启动\n", Status));
-    StartSerialBackground ();
     return EFI_SUCCESS;
   }
 
@@ -1498,20 +1490,10 @@ UefiMain (
     BOOLEAN              ForceMenu;
 
     ZeroMem (&mMenuConfig, sizeof (mMenuConfig));
-    if (!EFI_ERROR (Tb710fuMenuLoadConfig (&mMenuConfig))) {
-      if (mMenuConfig.Count > 0) {
-        mItems     = mMenuConfig.Items;
-        mItemCount = mMenuConfig.Count;
-      } else {
-        // 配置只有 [boot] timeout/default 时，菜单项仍用内置项，但保留超时设置。
-        Tb710fuMenuDefaultItems (mDefaultItems, &mItemCount);
-        mItems = mDefaultItems;
-      }
-    } else {
-      Tb710fuMenuDefaultItems (mDefaultItems, &mItemCount);
-      mItems = mDefaultItems;
-      ZeroMem (&mMenuConfig, sizeof (mMenuConfig));
-    }
+    (VOID)Tb710fuMenuLoadConfig (&mMenuConfig);
+    // 始终使用完整中文菜单项（避免 payload 的 3 项英文 unixnu.toml 覆盖掉中文菜单）
+    Tb710fuMenuDefaultItems (mDefaultItems, &mItemCount);
+    mItems = mDefaultItems;
 
     ForceMenu = FALSE;
     ZeroMem (&BootKeys, sizeof (BootKeys));
@@ -1519,22 +1501,22 @@ UefiMain (
       ForceMenu = BootKeys.VolumeUp || BootKeys.VolumeDown;
     }
 
-    // 默认不显示菜单：仅按住音量键，或配置明确给出非 0 timeout 时才进入界面
-    if (!ForceMenu) {
-      if (!mMenuConfig.Found || !mMenuConfig.HasTimeout || (mMenuConfig.Timeout == 0)) {
-        StartSerialBackground ();
-        return EFI_SUCCESS;
-      }
-    }
-
-    // timeout 只由配置决定；强制显示但配置没写 timeout 时一直等待，不再偷偷切安卓。
-    if (mMenuConfig.HasTimeout && (mMenuConfig.Timeout > 0)) {
-      TimeoutMs = (UINT32)mMenuConfig.Timeout * 1000U;
-    } else {
+    // 开机默认直接进入唯一中文菜单：
+    //   - 按住音量键进入：不自动倒计时，等待用户手动选择；
+    //   - 否则使用 unixnu.toml 的 timeout（若过短则保底 5 秒便于操作），未配置则用 PcdMenuTimeoutSeconds。
+    if (ForceMenu) {
       TimeoutMs = 0;
+    } else if (mMenuConfig.HasTimeout) {
+      UINT32  Sec = (mMenuConfig.Timeout < 0) ? 0U : (UINT32)mMenuConfig.Timeout;
+      if ((Sec > 0U) && (Sec < 5U)) {
+        Sec = 5U;
+      }
+      TimeoutMs = Sec * 1000U;
+    } else {
+      TimeoutMs = (UINT32)PcdGet16 (PcdMenuTimeoutSeconds) * 1000U;
     }
     ElapsedMs = 0;
-    mDefaultIndex  = ResolveDefaultIndex ();
+    mDefaultIndex  = 0;
     mDefaultAction = mItems[mDefaultIndex].Action;
     Refresh (TimeoutLeft (ElapsedMs, TimeoutMs));
   }
@@ -1548,35 +1530,63 @@ UefiMain (
 
     if (!PendingConfirm) {
       if (RisingEdge (Now.VolumeDown, mLastEdges.VolumeDown)) {
+        UINTN    Prev = mSelected;
+        BOOLEAN  WasCounting = (TimeoutMs != 0);
         mSelected = (mSelected + 1) % mItemCount;
+        TimeoutMs = 0;
         ElapsedMs = 0;
-        Refresh (TimeoutLeft (ElapsedMs, TimeoutMs));
+        DrawMenuItem (Prev, FALSE);
+        DrawMenuItem (mSelected, TRUE);
+        if (WasCounting) {
+          DrawFooter (0xFFFFFFFF);
+        }
       }
       if (RisingEdge (Now.VolumeUp, mLastEdges.VolumeUp)) {
+        UINTN    Prev = mSelected;
+        BOOLEAN  WasCounting = (TimeoutMs != 0);
         mSelected = (mSelected == 0) ? mItemCount - 1 : mSelected - 1;
+        TimeoutMs = 0;
         ElapsedMs = 0;
-        Refresh (TimeoutLeft (ElapsedMs, TimeoutMs));
+        DrawMenuItem (Prev, FALSE);
+        DrawMenuItem (mSelected, TRUE);
+        if (WasCounting) {
+          DrawFooter (0xFFFFFFFF);
+        }
       }
 
       if (TouchTap) {
         Index = HitTest (TapX, TapY);
         if (Index < mItemCount) {
-          mSelected = Index;
+          BOOLEAN  WasCounting = (TimeoutMs != 0);
+          TimeoutMs = 0;
           ElapsedMs = 0;
-          Refresh (TimeoutLeft (ElapsedMs, TimeoutMs));
-          TouchTap  = TRUE;   // 视为确认
+          if (Index != mSelected) {
+            UINTN  Prev = mSelected;
+            mSelected = Index;
+            DrawMenuItem (Prev, FALSE);
+            DrawMenuItem (mSelected, TRUE);
+            if (WasCounting) {
+              DrawFooter (0xFFFFFFFF);
+            }
+            TouchTap = FALSE;  // 单击选中，不立即执行
+          } else {
+            if (WasCounting) {
+              DrawFooter (0xFFFFFFFF);
+            }
+            TouchTap = TRUE;   // 再次点击当前选中项确认执行
+          }
         } else {
           TouchTap = FALSE;
         }
       }
 
       if (ConfirmPressed (&Now, TouchTap)) {
+        TimeoutMs = 0;
         ElapsedMs = 0;
         PendingAction = mItems[mSelected].Action;
 
         if (PendingAction == ACTION_BOOT) {
           mLastEdges = Now;
-          StartSerialBackground ();
           return EFI_SUCCESS;
         }
 
@@ -1623,7 +1633,6 @@ UefiMain (
           RisingEdge (Now.VolumeDown, mLastEdges.VolumeDown))
       {
         YesSelected = !YesSelected;
-        Refresh (0xFFFFFFFF);
         DrawConfirm (Question, YesSelected);
       }
 
@@ -1638,7 +1647,6 @@ UefiMain (
           } else if ((TapX >= X + 560) && (TapX <= X + 940)) {
             YesSelected = FALSE;
           }
-          Refresh (0xFFFFFFFF);
           DrawConfirm (Question, YesSelected);
           TouchTap = TRUE;
         } else {
@@ -1660,14 +1668,23 @@ UefiMain (
     }
 
     mLastEdges = Now;
-    SerialPoll ();
+    {
+      BOOLEAN  SerialActive = FALSE;
+      SerialPoll (&SerialActive);
+      if (SerialActive && (TimeoutMs != 0)) {
+        TimeoutMs = 0;
+        ElapsedMs = 0;
+        if (!PendingConfirm) {
+          DrawFooter (0xFFFFFFFF);
+        }
+      }
+    }
     gBS->Stall (10000);   // 10 ms
     ElapsedMs += 10;
 
     if (!PendingConfirm && (TimeoutMs != 0) && (ElapsedMs >= TimeoutMs)) {
       DEBUG ((DEBUG_INFO, "Tb710fuMenu: 超时无操作，执行默认项 %u\n", mDefaultIndex));
       if (mDefaultAction == ACTION_BOOT) {
-        StartSerialBackground ();
         return EFI_SUCCESS;
       }
 

@@ -1,0 +1,43 @@
+## @file
+#  TB710FU DeviceBootManagerLib：控制台就绪后默认直接进入中文启动菜单 Tb710fuMenu。
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = Tb710fuDeviceBootManagerLib
+  FILE_GUID                      = 6F9D8B4C-2A1E-4D73-9C84-3E5B7A1D0F22
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  LIBRARY_CLASS                  = DeviceBootManagerLib|DXE_DRIVER
+
+[Sources]
+  DeviceBootManagerLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  MsCorePkg/MsCorePkg.dec
+  PcBdsPkg/PcBdsPkg.dec
+  SiliciumPkg/SiliciumPkg.dec
+  QcomPkg/QcomPkg.dec
+  tb710fuPkg/tb710fuPkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  DevicePathLib
+  MemoryAllocationLib
+  UefiBootServicesTableLib
+  UefiBootManagerLib
+  MsBootOptionsLib
+  RfsProtectionLib
+
+[Protocols]
+  gEfiSimpleFileSystemProtocolGuid
+  gEfiFirmwareVolume2ProtocolGuid
+
+[Guids]
+  gUsbControllerInitGuid
+  gSdCardInitGuid

@@ -27,14 +27,21 @@
   IoLib
   MemoryAllocationLib
   PcdLib
+  PrintLib
   TimerLib
   UefiBootServicesTableLib
   UefiDriverEntryPoint
   UefiLib
+  UefiRuntimeServicesTableLib
 
 [Protocols]
-  gEfiBlockIoProtocolGuid           ## PRODUCES
-  gEfiDevicePathProtocolGuid        ## PRODUCES
+  gEfiBlockIoProtocolGuid
+  gEfiDevicePathProtocolGuid
+  gTb710fuUfsLun4ProtocolGuid       ## PRODUCES
+
+[Guids]
+  gEfiEventExitBootServicesGuid
+  gTb710fuPkgTokenSpaceGuid
 
 [FixedPcd]
   gTb710fuPkgTokenSpaceGuid.PcdUfsHostControllerBase

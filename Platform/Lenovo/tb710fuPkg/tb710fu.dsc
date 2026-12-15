@@ -22,7 +22,7 @@
   FLASH_DEFINITION               = tb710fuPkg/tb710fu.fdf
   USE_CUSTOM_DISPLAY_DRIVER      = 0
   TB710FU_ENABLE_UFS             = 0
-  TB710FU_ENABLE_PERIPH_PROBE    = 0
+  TB710FU_ENABLE_PERIPH_PROBE    = 1
   SOC_TYPE                       = 3
   DEVICE_MODEL                   = 0
   ENABLE_SECUREBOOT              = 0
@@ -59,10 +59,11 @@
   # UniXNU 日志二维码前缀
   gUniXNUPkgTokenSpaceGuid.PcdUniXNUDeviceModel|"TB710FU"
 
-  # 首次纯源码启动验证：禁止自研 UFS 主动复位/初始化，避免未建链时阻断启动
-  gTb710fuPkgTokenSpaceGuid.PcdUfsEnableSelfInit|0
+  # 启用自研 UFS 驱动（优先复用 ABL 现成链路，未建链时自建链以支持 A/B 切槽与 BCB）
+  gTb710fuPkgTokenSpaceGuid.PcdUfsEnableSelfInit|1
 
 [LibraryClasses]
+  DeviceBootManagerLib|tb710fuPkg/Library/DeviceBootManagerLib/DeviceBootManagerLib.inf
   MemoryMapLib|tb710fuPkg/Library/MemoryMapLib/MemoryMapLib.inf
   ConfigurationMapLib|tb710fuPkg/Library/ConfigurationMapLib/ConfigurationMapLib.inf
   UniXNULib|UniXNUPkg/Library/UniXNULib/UniXNULib.inf

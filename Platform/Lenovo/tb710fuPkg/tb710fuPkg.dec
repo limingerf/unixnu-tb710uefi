@@ -62,6 +62,9 @@
   ## 物理按键协议（菜单直接轮询，不依赖 ConSplitter）
   gTb710fuKeyProtocolGuid = { 0xEFCE7BDE, 0xD696, 0x493A, { 0x95, 0x12, 0x0F, 0xC1, 0xA0, 0xC7, 0x91, 0x11 } }
 
+  ## 专用 UFS LUN4 BlockIo 协议（仅供 A/B 切槽与 BCB 使用，避免 PartitionDxe/FatDxe 扫描全部安卓分区）
+  gTb710fuUfsLun4ProtocolGuid = { 0x6B41D2E9, 0x9F14, 0x4C32, { 0xA8, 0x25, 0x71, 0x0F, 0x4E, 0xB3, 0x92, 0x04 } }
+
 [PcdsFixedAtBuild]
   ## 外形尺寸与面板
   gTb710fuPkgTokenSpaceGuid.PcdPanelWidth|3200|UINT32|0x00000001
@@ -86,9 +89,9 @@
 
   ## 电源键 / 音量键的 PMIC 位置
   gTb710fuPkgTokenSpaceGuid.PcdPmk8550PonSid|0|UINT8|0x00000014
-  gTb710fuPkgTokenSpaceGuid.PcdPmk8550PonPeripheral|0x1300|UINT16|0x00000015
+  gTb710fuPkgTokenSpaceGuid.PcdPmk8550PonPeripheral|0x1310|UINT16|0x00000015
   gTb710fuPkgTokenSpaceGuid.PcdPm8550GpioSid|1|UINT8|0x00000016
-  gTb710fuPkgTokenSpaceGuid.PcdPm8550VolumeUpPeripheral|0x008D|UINT16|0x00000017
+  gTb710fuPkgTokenSpaceGuid.PcdPm8550VolumeUpPeripheral|0x8D10|UINT16|0x00000017
 
   ## 电池 / 充电（SPMI PMIC 充电器块，需实机标定后确认）
   gTb710fuPkgTokenSpaceGuid.PcdPmicChargerSid|7|UINT8|0x00000020
@@ -117,8 +120,8 @@
   gTb710fuPkgTokenSpaceGuid.PcdDwc3Base|0x0A600000|UINT64|0x00000040
   gTb710fuPkgTokenSpaceGuid.PcdDwc3Size|0x00200000|UINT32|0x00000041
   gTb710fuPkgTokenSpaceGuid.PcdUsbSmmuStreamId|0x40|UINT32|0x00000042
-  gTb710fuPkgTokenSpaceGuid.PcdUsbCdcVendorId|0x2717|UINT16|0x00000043
-  gTb710fuPkgTokenSpaceGuid.PcdUsbCdcProductId|0x710F|UINT16|0x00000044
+  gTb710fuPkgTokenSpaceGuid.PcdUsbCdcVendorId|0x1209|UINT16|0x00000043
+  gTb710fuPkgTokenSpaceGuid.PcdUsbCdcProductId|0x0001|UINT16|0x00000044
   gTb710fuPkgTokenSpaceGuid.PcdUsbCdcEnable|1|UINT8|0x00000045
 
   ## 触控（NT36532 / SPI4）

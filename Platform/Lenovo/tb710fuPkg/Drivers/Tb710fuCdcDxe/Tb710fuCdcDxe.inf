@@ -1,5 +1,5 @@
 ##
-# TB710FU USB CDC-ACM 串口 DXE（USB 设备协议客户端 + SerialIo）
+# TB710FU 独立 DWC3 USB CDC-ACM 串口 DXE（零厂商依赖，直驱 0x0A600000）
 #
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 ##
@@ -8,11 +8,13 @@
   BASE_NAME                      = Tb710fuCdcDxe
   FILE_GUID                      = 99B1893D-53E7-439A-AE46-762BE73579FF
   MODULE_TYPE                    = DXE_DRIVER
-  VERSION_STRING                 = 1.0
+  VERSION_STRING                 = 2.0
   ENTRY_POINT                    = InitializeTb710fuCdc
 
 [Sources]
   Tb710fuCdcDxe.c
+  CdcDwc3.c
+  CdcAcmProtocol.c
 
 [Packages]
   MdePkg/MdePkg.dec
@@ -23,18 +25,27 @@
 [LibraryClasses]
   BaseLib
   BaseMemoryLib
+  CacheMaintenanceLib
   DebugLib
+  IoLib
   MemoryAllocationLib
   PcdLib
+  PrintLib
+  TimerLib
   UefiBootServicesTableLib
   UefiDriverEntryPoint
   UefiLib
+  UefiRuntimeServicesTableLib
 
 [Protocols]
   gEfiSerialIoProtocolGuid          ## PRODUCES
-  gUsbDeviceProtocolGuid            ## CONSUMES
+
+[Guids]
+  gEfiEventExitBootServicesGuid
+  gTb710fuPkgTokenSpaceGuid
 
 [FixedPcd]
+  gTb710fuPkgTokenSpaceGuid.PcdDwc3Base
   gTb710fuPkgTokenSpaceGuid.PcdUsbCdcEnable
   gTb710fuPkgTokenSpaceGuid.PcdUsbCdcVendorId
   gTb710fuPkgTokenSpaceGuid.PcdUsbCdcProductId

@@ -437,6 +437,17 @@ Tb710fuI2cInitialize (
     mSclPinBase = TB710FU_TLMM_I2C2_BASE + TLMM_GPIO_STRIDE;
   }
 
+  // TB710FU i2c6/i2c2 的 GENI FIFO 被芯片熔丝禁用，直接使用已实机验证的 TLMM 开漏 GPIO Bit-Bang，
+  // 避免未开 QUP1 时钟时触碰 0x00A98000 / 0x00A88000。
+  if (mSdaPinBase != 0) {
+    mI2cBase    = Base;
+    mUseBitBang = TRUE;
+    mI2cReady   = TRUE;
+    DEBUG ((DEBUG_INFO, "Tb710fuI2c: SE 0x%lx 直接启用 TLMM GPIO Bit-Bang (0x%lx)\n",
+            (UINT64)Base, (UINT64)mSdaPinBase));
+    return EFI_SUCCESS;
+  }
+
   Rev       = MmioRead32 (Base + GENI_FW_REVISION_RO);
   IfDisable = MmioRead32 (Base + GENI_IF_DISABLE_RO);
 

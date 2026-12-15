@@ -25,6 +25,7 @@
 
 #include <Uefi.h>
 
+#include <Guid/EventGroup.h>
 #include <IndustryStandard/Ufs.h>
 #include <IndustryStandard/UfsHci.h>
 
@@ -35,18 +36,38 @@
 #include <Library/IoLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/PcdLib.h>
+#include <Library/PrintLib.h>
 #include <Library/TimerLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiDriverEntryPoint.h>
 #include <Library/UefiLib.h>
+#include <Library/UefiRuntimeServicesTableLib.h>
 #include <Protocol/BlockIo.h>
 #include <Protocol/DevicePath.h>
 
 #include "Tb710fuBoard.h"
 
-#define UFS_TIMEOUT_US        2000000ULL
+STATIC
+VOID
+UfsSetDiag (
+  IN CONST CHAR8  *Text
+  )
+{
+  if ((gRT != NULL) && (Text != NULL)) {
+    (VOID)gRT->SetVariable (
+                 L"Tb710fuDiagUfs",
+                 &gTb710fuPkgTokenSpaceGuid,
+                 EFI_VARIABLE_BOOTSERVICE_ACCESS,
+                 AsciiStrSize (Text),
+                 (VOID *)Text
+                 );
+  }
+}
+
+#define UFS_TIMEOUT_US        500000ULL
 #define UFS_POLL_STEP_US      10
 #define UFS_MAX_SLOTS         8
+#define UFS_DMA_BUF_BYTES     0x10000U
 //
 // 单条 SCSI 命令最多 60KiB：缓冲区首地址不一定是 4KiB 对齐，
 // 60KiB 最多跨 16 个 4KiB 页，仍能塞进 16 条 PRDT。
@@ -95,10 +116,22 @@ IsUfsDevicePath (
   return FALSE;
 }
 
+#define UFS_MAX_LUNS          6U
+
 typedef struct {
+  UINT32                Signature;
+  UINT8                 Lun;
   EFI_HANDLE            Handle;
   EFI_BLOCK_IO_PROTOCOL BlockIo;
   EFI_BLOCK_IO_MEDIA    Media;
+  UINT32                BlockSize;
+  UINT64                LastLba;
+} TB710FU_UFS_LUN_DEV;
+
+#define TB710FU_UFS_LUN_SIG   SIGNATURE_32 ('T', 'U', 'F', 'S')
+#define UFS_LUN_FROM_BIO(a)   CR (a, TB710FU_UFS_LUN_DEV, BlockIo, TB710FU_UFS_LUN_SIG)
+
+typedef struct {
   UINT32                HcBase;
   UINT32                HcSize;
 
@@ -106,13 +139,29 @@ typedef struct {
   UINTN                 Nutrs;
   UINT8                 NextSlot;
 
-  UINT8                 *CmdDesc;       // 每槽 512B，128B 对齐
+  UINT8                 *CmdDesc;       // 每槽 1024B，128B 对齐
   UINT32                CmdDescStride;
+  UINT8                 *DmaBuf;        // 64KiB 32-bit DMA 中转缓冲
+  EFI_EVENT             EbsEvent;
+  UINT32                OrigIe;
+  UINT32                OrigRunStop;
+  UINT32                OrigListLow;
+  UINT32                OrigListHigh;
+  BOOLEAN               OrigValid;
+  UINT32                SmmuBank;
+  UINT32                SmmuPages;
+  UINT8                 LastOcs;
+  UINT8                 LastRsp;
+  UINT8                 LastSts;
+  UINT8                 LastSk;
+  UINT8                 LastAsc;
+  UINT8                 LastAscq;
+  UINT32                LastIs;
+  BOOLEAN               LastTimeout;
 
-  UINT32                BlockSize;
-  UINT64                LastLba;
   BOOLEAN               LinkUp;
   BOOLEAN               AllowWrite;
+  TB710FU_UFS_LUN_DEV   Luns[UFS_MAX_LUNS];
 } TB710FU_UFS_INSTANCE;
 
 STATIC TB710FU_UFS_INSTANCE  *mUfs;
@@ -220,6 +269,7 @@ UfsUicCommand (
 STATIC
 EFI_STATUS
 UfsScsiCommand (
+  IN  UINT8               Lun,
   IN  UINT8               *Cdb,
   IN  UINT8               CdbLen,
   IN  UFS_DATA_DIRECTION  Dir,
@@ -238,7 +288,7 @@ UfsScsiCommand (
   UINT32            ExpLen;
   UINT64            Deadline;
 
-  if (Length > UFS_MAX_DATA_LEN_PER_PRD) {
+  if (Length > UFS_DMA_BUF_BYTES) {
     return EFI_INVALID_PARAMETER;
   }
 
@@ -248,16 +298,16 @@ UfsScsiCommand (
   ZeroMem (Desc, mUfs->CmdDescStride);
 
   Trd     = &mUfs->Trl[Slot];
+  ZeroMem (Trd, sizeof (UTP_TRD));
   CmdUpiu = (UTP_COMMAND_UPIU *)Desc;
   RspUpiu = (UTP_RESPONSE_UPIU *)(Desc + 32);              // RuO = 0x20 / 4 = 8
   Prdt    = (UTP_TR_PRD *)(Desc + 32 + 56);                 // PrdtO = (32+56)/4 = 22
 
-  // 命令 UPIU
+  // 命令 UPIU（SIMPLE 任务属性 = 0）
   CmdUpiu->TransCode = 0x01;
-  CmdUpiu->Flags     = (UINT8)(BIT0 |
-                               ((Dir == UfsDataIn)  ? BIT6 : 0) |
+  CmdUpiu->Flags     = (UINT8)(((Dir == UfsDataIn)  ? BIT6 : 0) |
                                ((Dir == UfsDataOut) ? BIT5 : 0));
-  CmdUpiu->Lun       = 0;
+  CmdUpiu->Lun       = Lun;
   CmdUpiu->TaskTag   = Slot;
   CmdUpiu->CmdSet    = 0;
 
@@ -266,26 +316,17 @@ UfsScsiCommand (
   CmdUpiu->ExpDataTranLen = ExpLen;
   CopyMem (CmdUpiu->Cdb, Cdb, CdbLen);
 
-  // PRDT：按 4 KiB 页边界切分（最多 16 条），不假设缓冲区物理连续。
-  // 注意不能只按长度切：首地址未 4KiB 对齐时，第一条 PRD 会跨页。
+  // 统一使用 32-bit 物理连续中转缓冲 mUfs->DmaBuf，避免 >4GB 或跨页未对齐 DMA 故障
   PrdtCount = 0;
   if ((Dir != UfsNoData) && (Length != 0)) {
-    UINTN Offset = 0;
-    while ((Offset < Length) && (PrdtCount < UFS_MAX_PRD_ENTRIES)) {
-      UINT64 Addr = (UINT64)(UINTN)Buffer + Offset;
-      UINTN  PageRemain = EFI_PAGE_SIZE - (UINTN)(Addr & (EFI_PAGE_SIZE - 1));
-      UINTN  This = MIN (PageRemain, Length - Offset);
-
-      Prdt[PrdtCount].DbCount  = (UINT16)(This - 1);
-      Prdt[PrdtCount].DbAddr   = (UINT32)RShiftU64 (Addr, 2);
-      Prdt[PrdtCount].DbAddrU  = (UINT32)RShiftU64 (Addr, 32);
-      Offset += This;
-      PrdtCount++;
+    if (Dir == UfsDataOut) {
+      CopyMem (mUfs->DmaBuf, Buffer, Length);
     }
-    if (Offset < Length) {
-      DEBUG ((DEBUG_ERROR, "Tb710fuUfs: PRDT 不足，长度 0x%x 只覆盖 0x%lx\n", Length, Offset));
-      return EFI_BAD_BUFFER_SIZE;
-    }
+    UINT64 Addr = (UINT64)(UINTN)mUfs->DmaBuf;
+    Prdt[0].DbCount = (UINT16)(Length - 1);
+    Prdt[0].DbAddr  = (UINT32)RShiftU64 (Addr, 2);
+    Prdt[0].DbAddrU = (UINT32)RShiftU64 (Addr, 32);
+    PrdtCount = 1;
   }
 
   Trd->Int    = UFS_INTERRUPT_COMMAND;
@@ -299,12 +340,10 @@ UfsScsiCommand (
   Trd->PrdtL  = PrdtCount;
   Trd->PrdtO  = 22;
 
-  // DMA 一致性：命令描述符、TRD 和数据缓冲区都必须先写回 D-cache。
-  // 只 flush 数据 buffer 不够，控制器读的是 Desc/Trl 里的旧副本。
   WriteBackInvalidateDataCacheRange (Desc, mUfs->CmdDescStride);
   WriteBackInvalidateDataCacheRange (Trd, sizeof (UTP_TRD));
-  if ((Buffer != NULL) && (Length != 0)) {
-    WriteBackInvalidateDataCacheRange (Buffer, Length);
+  if ((Dir != UfsNoData) && (Length != 0)) {
+    WriteBackInvalidateDataCacheRange (mUfs->DmaBuf, Length);
   }
 
   MemoryFence ();
@@ -325,22 +364,38 @@ UfsScsiCommand (
     Deadline += UFS_POLL_STEP_US;
   }
 
+  mUfs->LastTimeout = FALSE;
+  mUfs->LastOcs     = 0xFF;
+  mUfs->LastRsp     = 0xFF;
+  mUfs->LastSts     = 0xFF;
+  mUfs->LastIs      = 0;
+
   if (Deadline >= UFS_TIMEOUT_US) {
-    DEBUG ((DEBUG_ERROR, "Tb710fuUfs: 槽 %u 命令超时\n", Slot));
-    // 清该槽，避免后续命令永远挂住
-    UfsWrite (UFS_HC_UTRLCLR_OFFSET, (UINT32)(BIT0 << Slot));
-    UfsWrite (UFS_HC_UTRLDBR_OFFSET, (UINT32)(BIT0 << Slot));
+    mUfs->LastTimeout = TRUE;
+    mUfs->LastIs      = UfsRead (UFS_HC_IS_OFFSET);
+    DEBUG ((DEBUG_ERROR, "Tb710fuUfs: slot %u timeout IS=0x%x\n", Slot, mUfs->LastIs));
+    // UFSHCI UTRLCLR 为低有效（清对应 bit 取消该槽）
+    UfsWrite (UFS_HC_UTRLCLR_OFFSET, ~(UINT32)(BIT0 << Slot));
     return EFI_TIMEOUT;
   }
 
-  // 控制器写完响应后，CPU 必须先失效对应 cache line，再读 Ocs/Response/Residual。
-  // 否则可能读到命令发出前的旧值，把失败当成功。
-  InvalidateDataCacheRange (RspUpiu, sizeof (UTP_RESPONSE_UPIU));
-  InvalidateDataCacheRange (Trd, sizeof (UTP_TRD));
-  if ((Dir == UfsDataIn) && (Buffer != NULL) && (Length != 0)) {
-    InvalidateDataCacheRange (Buffer, Length);
+  InvalidateDataCacheRange (Desc, mUfs->CmdDescStride);
+  InvalidateDataCacheRange (mUfs->Trl, mUfs->Nutrs * sizeof (UTP_TRD));
+  if ((Dir == UfsDataIn) && (Length != 0)) {
+    InvalidateDataCacheRange (mUfs->DmaBuf, Length);
+    MemoryFence ();
+    CopyMem (Buffer, mUfs->DmaBuf, Length);
+  } else {
+    MemoryFence ();
   }
-  MemoryFence ();
+
+  mUfs->LastOcs  = (UINT8)Trd->Ocs;
+  mUfs->LastRsp  = RspUpiu->Response;
+  mUfs->LastSts  = RspUpiu->Status;
+  mUfs->LastSk   = RspUpiu->SenseData[2] & 0x0FU;
+  mUfs->LastAsc  = RspUpiu->SenseData[12];
+  mUfs->LastAscq = RspUpiu->SenseData[13];
+  mUfs->LastIs   = UfsRead (UFS_HC_IS_OFFSET);
 
   if (Residual != NULL) {
     *Residual = SwapBytes32 (RspUpiu->ResTranCount);
@@ -352,11 +407,24 @@ UfsScsiCommand (
     return EFI_DEVICE_ERROR;
   }
 
-  if (RspUpiu->Response != 0) {
+  if ((RspUpiu->Response != 0) || (RspUpiu->Status != 0)) {
     return EFI_DEVICE_ERROR;
   }
 
   return EFI_SUCCESS;
+}
+
+/**
+  发送 START STOP UNIT (PC=1 ACTIVE) 到 Well-Known LUN 0xD0，唤醒 ABL 休眠的 UFS 设备。
+**/
+STATIC
+EFI_STATUS
+UfsWakeActive (
+  VOID
+  )
+{
+  UINT8  Cdb[6] = { 0x1B, 0x00, 0x00, 0x00, 0x10, 0x00 };
+  return UfsScsiCommand (0xD0, Cdb, sizeof (Cdb), UfsNoData, NULL, 0, NULL);
 }
 
 /**
@@ -365,10 +433,11 @@ UfsScsiCommand (
 STATIC
 EFI_STATUS
 UfsTestUnitReady (
+  IN UINT8  Lun
   )
 {
   UINT8 Cdb[6] = { 0x00, 0, 0, 0, 0, 0 };
-  return UfsScsiCommand (Cdb, sizeof (Cdb), UfsNoData, NULL, 0, NULL);
+  return UfsScsiCommand (Lun, Cdb, sizeof (Cdb), UfsNoData, NULL, 0, NULL);
 }
 
 /**
@@ -377,6 +446,7 @@ UfsTestUnitReady (
 STATIC
 EFI_STATUS
 UfsReadCapacity (
+  IN  UINT8  Lun,
   OUT UINT64 *LastLba,
   OUT UINT32 *BlockSize
   )
@@ -388,7 +458,7 @@ UfsReadCapacity (
   UINT32     Size;
 
   ZeroMem (Data, sizeof (Data));
-  Status = UfsScsiCommand (Cdb, sizeof (Cdb), UfsDataIn, Data, sizeof (Data), NULL);
+  Status = UfsScsiCommand (Lun, Cdb, sizeof (Cdb), UfsDataIn, Data, sizeof (Data), NULL);
   if (EFI_ERROR (Status)) {
     return Status;
   }
@@ -412,10 +482,11 @@ UfsReadCapacity (
 STATIC
 EFI_STATUS
 UfsRw (
-  IN BOOLEAN IsWrite,
-  IN UINT64  Lba,
-  IN UINT32  Blocks,
-  IN VOID    *Buffer
+  IN TB710FU_UFS_LUN_DEV  *Dev,
+  IN BOOLEAN              IsWrite,
+  IN UINT64               Lba,
+  IN UINT32               Blocks,
+  IN VOID                 *Buffer
   )
 {
   EFI_STATUS  Status;
@@ -435,11 +506,12 @@ UfsRw (
 
   Residual = 0;
   Status = UfsScsiCommand (
+             Dev->Lun,
              Cdb,
              sizeof (Cdb),
              IsWrite ? UfsDataOut : UfsDataIn,
              Buffer,
-             Blocks * mUfs->BlockSize,
+             Blocks * Dev->BlockSize,
              &Residual
              );
   if (EFI_ERROR (Status)) {
@@ -447,8 +519,8 @@ UfsRw (
   }
 
   if (Residual != 0) {
-    DEBUG ((DEBUG_ERROR, "Tb710fuUfs: %a 短传输，LBA=0x%lx 块数=%u 剩余=%u\n",
-            IsWrite ? "WRITE" : "READ", Lba, Blocks, Residual));
+    DEBUG ((DEBUG_ERROR, "Tb710fuUfs: LUN%u %a 短传输，LBA=0x%lx 块数=%u 剩余=%u\n",
+            Dev->Lun, IsWrite ? "WRITE" : "READ", Lba, Blocks, Residual));
     return EFI_DEVICE_ERROR;
   }
 
@@ -456,33 +528,32 @@ UfsRw (
 }
 
 /**
-  以 64KiB 为单位完成一次较大的读/写。
+  以 60KiB 为单位完成一次较大的读/写。
 **/
 STATIC
 EFI_STATUS
 UfsTransfer (
-  IN BOOLEAN IsWrite,
-  IN UINT64  Lba,
-  IN UINT8   *Buffer,
-  IN UINTN   Length
+  IN TB710FU_UFS_LUN_DEV  *Dev,
+  IN BOOLEAN              IsWrite,
+  IN UINT64               Lba,
+  IN UINT8                *Buffer,
+  IN UINTN                Length
   )
 {
   EFI_STATUS Status;
   UINTN      ChunkBytes;
-  UINT32     ChunkBlocks;
   UINTN      Offset;
 
-  ChunkBytes  = (UFS_CHUNK_BYTES / mUfs->BlockSize) * mUfs->BlockSize;
+  ChunkBytes  = (UFS_CHUNK_BYTES / Dev->BlockSize) * Dev->BlockSize;
   if (ChunkBytes == 0) {
-    ChunkBytes = mUfs->BlockSize;
+    ChunkBytes = Dev->BlockSize;
   }
-  ChunkBlocks = (UINT32)(ChunkBytes / mUfs->BlockSize);
 
   for (Offset = 0; Offset < Length; Offset += ChunkBytes) {
     UINTN This = MIN (ChunkBytes, Length - Offset);
-    UINT32 Blocks = (UINT32)((This + mUfs->BlockSize - 1) / mUfs->BlockSize);
+    UINT32 Blocks = (UINT32)((This + Dev->BlockSize - 1) / Dev->BlockSize);
 
-    Status = UfsRw (IsWrite, Lba + (Offset / mUfs->BlockSize), Blocks, Buffer + Offset);
+    Status = UfsRw (Dev, IsWrite, Lba + (Offset / Dev->BlockSize), Blocks, Buffer + Offset);
     if (EFI_ERROR (Status)) {
       return Status;
     }
@@ -505,23 +576,26 @@ UfsReadBlocks (
   OUT VOID                  *Buffer
   )
 {
-  if (Buffer == NULL) {
+  TB710FU_UFS_LUN_DEV  *Dev;
+
+  if ((This == NULL) || (Buffer == NULL)) {
     return EFI_INVALID_PARAMETER;
   }
-  if (MediaId != mUfs->Media.MediaId) {
+  Dev = UFS_LUN_FROM_BIO (This);
+  if (MediaId != Dev->Media.MediaId) {
     return EFI_MEDIA_CHANGED;
   }
-  if ((BufferSize % mUfs->BlockSize) != 0) {
+  if ((BufferSize % Dev->BlockSize) != 0) {
     return EFI_BAD_BUFFER_SIZE;
   }
-  if ((Lba + (BufferSize / mUfs->BlockSize)) > (mUfs->LastLba + 1)) {
+  if ((Lba + (BufferSize / Dev->BlockSize)) > (Dev->LastLba + 1)) {
     return EFI_INVALID_PARAMETER;
   }
   if (BufferSize == 0) {
     return EFI_SUCCESS;
   }
 
-  return UfsTransfer (FALSE, Lba, Buffer, BufferSize);
+  return UfsTransfer (Dev, FALSE, Lba, Buffer, BufferSize);
 }
 
 STATIC
@@ -535,29 +609,31 @@ UfsWriteBlocks (
   IN VOID                  *Buffer
   )
 {
-  EFI_STATUS  Status;
-  UINT8       *Verify;
+  EFI_STATUS           Status;
+  UINT8                *Verify;
+  TB710FU_UFS_LUN_DEV  *Dev;
 
-  if (Buffer == NULL) {
+  if ((This == NULL) || (Buffer == NULL)) {
     return EFI_INVALID_PARAMETER;
   }
+  Dev = UFS_LUN_FROM_BIO (This);
   if (!mUfs->AllowWrite) {
     return EFI_WRITE_PROTECTED;
   }
-  if (MediaId != mUfs->Media.MediaId) {
+  if (MediaId != Dev->Media.MediaId) {
     return EFI_MEDIA_CHANGED;
   }
-  if ((BufferSize % mUfs->BlockSize) != 0) {
+  if ((BufferSize % Dev->BlockSize) != 0) {
     return EFI_BAD_BUFFER_SIZE;
   }
-  if ((Lba + (BufferSize / mUfs->BlockSize)) > (mUfs->LastLba + 1)) {
+  if ((Lba + (BufferSize / Dev->BlockSize)) > (Dev->LastLba + 1)) {
     return EFI_INVALID_PARAMETER;
   }
   if (BufferSize == 0) {
     return EFI_SUCCESS;
   }
 
-  Status = UfsTransfer (TRUE, Lba, Buffer, BufferSize);
+  Status = UfsTransfer (Dev, TRUE, Lba, Buffer, BufferSize);
   if (EFI_ERROR (Status)) {
     return Status;
   }
@@ -571,14 +647,14 @@ UfsWriteBlocks (
     return EFI_OUT_OF_RESOURCES;
   }
 
-  if (EFI_ERROR (UfsTransfer (FALSE, Lba, Verify, BufferSize))) {
+  if (EFI_ERROR (UfsTransfer (Dev, FALSE, Lba, Verify, BufferSize))) {
     FreePool (Verify);
     return EFI_DEVICE_ERROR;
   }
 
   if (CompareMem (Verify, Buffer, BufferSize) != 0) {
     FreePool (Verify);
-    DEBUG ((DEBUG_ERROR, "Tb710fuUfs: 写入回读不一致，LBA=0x%lx\n", (UINT64)Lba));
+    DEBUG ((DEBUG_ERROR, "Tb710fuUfs: LUN%u 写入回读不一致，LBA=0x%lx\n", Dev->Lun, (UINT64)Lba));
     return EFI_DEVICE_ERROR;
   }
 
@@ -593,23 +669,21 @@ UfsFlushBlocks (
   IN EFI_BLOCK_IO_PROTOCOL *This
   )
 {
-  UINT8       Cdb[10];
-  EFI_STATUS  Status;
+  UINT8                Cdb[10];
+  EFI_STATUS           Status;
+  TB710FU_UFS_LUN_DEV  *Dev;
 
-  if (mUfs == NULL) {
+  if ((mUfs == NULL) || (This == NULL)) {
     return EFI_NOT_READY;
   }
+  Dev = UFS_LUN_FROM_BIO (This);
 
-  //
-  // SCSI SYNCHRONIZE CACHE(10)：LBA=0、块数=0 表示刷整个设备。
-  // BlockIo 的写完成只代表数据进了 UFS 设备缓存，GPT/BCB 要落盘必须再发这条命令。
-  //
   ZeroMem (Cdb, sizeof (Cdb));
   Cdb[0] = 0x35;
 
-  Status = UfsScsiCommand (Cdb, sizeof (Cdb), UfsNoData, NULL, 0, NULL);
+  Status = UfsScsiCommand (Dev->Lun, Cdb, sizeof (Cdb), UfsNoData, NULL, 0, NULL);
   if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_ERROR, "Tb710fuUfs: SYNCHRONIZE CACHE 失败 (%r)\n", Status));
+    DEBUG ((DEBUG_ERROR, "Tb710fuUfs: LUN%u SYNCHRONIZE CACHE 失败 (%r)\n", Dev->Lun, Status));
   }
 
   return Status;
@@ -643,6 +717,153 @@ UfsReset (
 //
 // ------------------------- 初始化 -------------------------
 //
+#define UFS_APPS_SMMU_BASE    0x15000000ULL
+#define UFS_STREAM_ID         0x60U
+
+STATIC
+BOOLEAN
+UfsEnsureSmmuIdentity (
+  VOID
+  )
+{
+  UINTN    Smmu;
+  UINT32   Scr0;
+  UINT32   Id0;
+  UINT32   Id1;
+  UINTN    Groups;
+  UINTN    Banks;
+  UINTN    Pages;
+  UINTN    Idx;
+  INTN     MatchSlot;
+  INTN     ChosenBank;
+  BOOLEAN  BankUsed[128];
+  UINTN    Bank;
+  UINTN    Slot;
+  UINTN    CbOff;
+
+  Smmu = (UINTN)UFS_APPS_SMMU_BASE;
+  Scr0 = MmioRead32 (Smmu + 0x00U);
+  if ((Scr0 & BIT0) != 0) {
+    return TRUE;
+  }
+
+  Id0    = MmioRead32 (Smmu + 0x20U);
+  Id1    = MmioRead32 (Smmu + 0x24U);
+  Groups = Id0 & 0xFFU;
+  Banks  = Id1 & 0xFFU;
+  Pages  = 1U << (((Id1 >> 28) & 7U) + 1U);
+  if (((Id0 & BIT27) == 0) || (Groups == 0) || (Groups > 128U) ||
+      (Banks == 0) || (Banks > 128U) || (Pages > 128U))
+  {
+    return FALSE;
+  }
+
+  ZeroMem (BankUsed, sizeof (BankUsed));
+  mUfs->SmmuPages = (UINT32)Pages;
+  mUfs->SmmuBank  = 0xFFFFFFFFU;
+  MatchSlot = -1;
+  for (Idx = 0; Idx < Groups; Idx++) {
+    UINT32  Smr  = MmioRead32 (Smmu + 0x800U + 4U * Idx);
+    UINT32  Id;
+    UINT32  Mask;
+    if ((Smr & BIT31) == 0) {
+      continue;
+    }
+    Id   = Smr & 0x7FFFU;
+    Mask = (Smr >> 16) & 0x7FFFU;
+    if ((UFS_STREAM_ID & ~Mask) == (Id & ~Mask)) {
+      MatchSlot = (INTN)Idx;
+    }
+    UINT32  S2cr = MmioRead32 (Smmu + 0xC00U + 4U * Idx);
+    if (((S2cr >> 16) & 3U) == 0) {
+      UINTN  B = S2cr & 0xFFU;
+      if (B < 128U) {
+        BankUsed[B] = TRUE;
+      }
+    }
+  }
+
+  if (MatchSlot >= 0) {
+    UINT32  S2cr = MmioRead32 (Smmu + 0xC00U + 4U * (UINTN)MatchSlot);
+    if (((S2cr >> 16) & 3U) == 0) {
+      Bank  = S2cr & 0xFFU;
+      CbOff = (Pages + Bank) * 4096U;
+      if ((Bank < Banks) &&
+          ((MmioRead32 (Smmu + CbOff) & BIT0) == 0) &&
+          ((MmioRead32 (Smmu + 0x1000U + 4U * Bank) & 0x30000U) == 0x10000U) &&
+          ((MmioRead32 (Smmu + 0x1800U + 4U * Bank) & 1U) == 1U))
+      {
+        mUfs->SmmuBank = (UINT32)Bank;
+        return TRUE;
+      }
+    }
+  }
+
+  // SM8650 QHEE 保留低位 SMR/CB 槽位；必须自顶向下选取可写 context bank 与 SMR 槽位
+  ChosenBank = -1;
+  for (Idx = Banks; Idx > 0; Idx--) {
+    Bank = Idx - 1;
+    if (BankUsed[Bank]) {
+      continue;
+    }
+    CbOff = (Pages + Bank) * 4096U;
+    if ((MmioRead32 (Smmu + CbOff) & BIT0) != 0) {
+      continue;
+    }
+    MmioWrite32 (Smmu + CbOff, 0);
+    MemoryFence ();
+    if (MmioRead32 (Smmu + CbOff) != 0) {
+      continue;
+    }
+    MmioWrite32 (Smmu + 0x1800U + 4U * Bank, 1U);
+    MmioWrite32 (Smmu + 0x1000U + 4U * Bank, 0x10000U);
+    MemoryFence ();
+    if ((MmioRead32 (Smmu + 0x1800U + 4U * Bank) == 1U) &&
+        (MmioRead32 (Smmu + 0x1000U + 4U * Bank) == 0x10000U))
+    {
+      ChosenBank = (INTN)Bank;
+      break;
+    }
+  }
+
+  if (ChosenBank < 0) {
+    return FALSE;
+  }
+
+  if (MatchSlot >= 0) {
+    MmioWrite32 (Smmu + 0xC00U + 4U * (UINTN)MatchSlot, (UINT32)ChosenBank);
+    MemoryFence ();
+    MmioWrite32 (Smmu + 0x800U + 4U * (UINTN)MatchSlot, BIT31 | UFS_STREAM_ID);
+    MemoryFence ();
+    if ((MmioRead32 (Smmu + 0xC00U + 4U * (UINTN)MatchSlot) == (UINT32)ChosenBank) &&
+        (MmioRead32 (Smmu + 0x800U + 4U * (UINTN)MatchSlot) == (BIT31 | UFS_STREAM_ID)))
+    {
+      mUfs->SmmuBank = (UINT32)ChosenBank;
+      return TRUE;
+    }
+    return FALSE;
+  }
+
+  for (Idx = Groups; Idx > 0; Idx--) {
+    Slot = Idx - 1;
+    if ((MmioRead32 (Smmu + 0x800U + 4U * Slot) & BIT31) != 0) {
+      continue;
+    }
+    MmioWrite32 (Smmu + 0xC00U + 4U * Slot, (UINT32)ChosenBank);
+    MemoryFence ();
+    MmioWrite32 (Smmu + 0x800U + 4U * Slot, BIT31 | UFS_STREAM_ID);
+    MemoryFence ();
+    if ((MmioRead32 (Smmu + 0xC00U + 4U * Slot) == (UINT32)ChosenBank) &&
+        (MmioRead32 (Smmu + 0x800U + 4U * Slot) == (BIT31 | UFS_STREAM_ID)))
+    {
+      mUfs->SmmuBank = (UINT32)ChosenBank;
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
 STATIC
 EFI_STATUS
 UfsHostInit (
@@ -658,7 +879,7 @@ UfsHostInit (
 
   Cap = UfsRead (UFS_HC_CAP_OFFSET);
   if ((Cap == 0) || (Cap == 0xFFFFFFFF)) {
-    DEBUG ((DEBUG_ERROR, "Tb710fuUfs: CAP 读取异常 0x%x，控制器不存在\n", Cap));
+    UfsSetDiag ("CAP");
     return EFI_NOT_FOUND;
   }
 
@@ -667,85 +888,124 @@ UfsHostInit (
     Nutrs = UFS_MAX_SLOTS;
   }
   mUfs->Nutrs = Nutrs;
-  DEBUG ((DEBUG_INFO, "Tb710fuUfs: CAP=0x%08x VER=0x%08x 槽数=%u\n",
-          Cap, UfsRead (UFS_HC_VER_OFFSET), Nutrs));
 
-  // 若 ABL 已使能控制器且 UFS 链路已建好（HCE=1 且 DP=1），保留现成链路，
-  // 避免在无 QMP PHY 初始化的情况下关闭 HCE 导致链路永久断开。
+  // 严格复用 ABL 已就绪的 UFS 链路（HCE=1 且 HCS[3:0]=0xF），绝不重置 HCE/PHY
   Data = UfsRead (UFS_HC_ENABLE_OFFSET);
   if (((Data & UFS_HC_HCE_EN) == 0) ||
-      ((UfsRead (UFS_HC_STATUS_OFFSET) & UFS_HC_HCS_DP) == 0))
+      ((UfsRead (UFS_HC_STATUS_OFFSET) & 0x0FU) != 0x0FU) ||
+      (UfsRead (UFS_HC_UTRLDBR_OFFSET) != 0))
   {
-    if ((Data & UFS_HC_HCE_EN) != 0) {
-      UfsWrite (UFS_HC_ENABLE_OFFSET, 0);
-      if (EFI_ERROR (UfsWaitBit (UFS_HC_ENABLE_OFFSET, UFS_HC_HCE_EN, FALSE))) {
-        DEBUG ((DEBUG_ERROR, "Tb710fuUfs: 关闭 HCE 超时\n"));
-        return EFI_DEVICE_ERROR;
-      }
-    }
-
-    UfsWrite (UFS_HC_ENABLE_OFFSET, UFS_HC_HCE_EN);
-    if (EFI_ERROR (UfsWaitBit (UFS_HC_ENABLE_OFFSET, UFS_HC_HCE_EN, TRUE))) {
-      DEBUG ((DEBUG_ERROR, "Tb710fuUfs: 使能 HCE 超时\n"));
-      return EFI_DEVICE_ERROR;
-    }
-    if (EFI_ERROR (UfsWaitBit (UFS_HC_STATUS_OFFSET, UFS_HC_HCS_UCRDY, TRUE))) {
-      DEBUG ((DEBUG_ERROR, "Tb710fuUfs: UCRDY 未就绪\n"));
-      return EFI_DEVICE_ERROR;
-    }
+    CHAR8  Diag[48];
+    AsciiSPrint (Diag, sizeof (Diag), "HCE=%x HCS=%x DBR=%x",
+                 Data, UfsRead (UFS_HC_STATUS_OFFSET), UfsRead (UFS_HC_UTRLDBR_OFFSET));
+    UfsSetDiag (Diag);
+    return EFI_NOT_READY;
   }
 
-  // UTRL：多分配一个对齐余量页，但只清零实际表大小，避免对齐后越界清零。
+  mUfs->OrigIe       = UfsRead (UFS_HC_IE_OFFSET);
+  mUfs->OrigRunStop  = UfsRead (UFS_HC_UTRLRSR_OFFSET) & UFS_HC_UTRLRSR;
+  mUfs->OrigListLow  = UfsRead (UFS_HC_UTRLBA_OFFSET);
+  mUfs->OrigListHigh = UfsRead (UFS_HC_UTRLBAU_OFFSET);
+  mUfs->OrigValid    = TRUE;
+  (VOID)Retry;
+  (VOID)UfsUicCommand;
+
+  // UTRL / CmdDesc / DmaBuf 全部申请 32-bit 物理地址（<= 0xFFFFFFFF）
+  EFI_PHYSICAL_ADDRESS  Addr;
   TrlSize = Nutrs * sizeof (UTP_TRD);
   Pages   = EFI_SIZE_TO_PAGES (TrlSize + UFS_TRD_ALIGN);
-  Status  = gBS->AllocatePages (AllocateAnyPages, EfiBootServicesData, Pages, (EFI_PHYSICAL_ADDRESS *)&mUfs->Trl);
+  Addr    = 0xFFFFFFFFULL;
+  Status  = gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, Pages, &Addr);
   if (EFI_ERROR (Status)) {
     return Status;
   }
-  ZeroMem (mUfs->Trl, Pages * EFI_PAGE_SIZE);
-  // 128 字节对齐
-  mUfs->Trl = (UTP_TRD *)ALIGN_VALUE ((UINTN)mUfs->Trl, UFS_TRD_ALIGN);
-  ZeroMem (mUfs->Trl, TrlSize);
+  ZeroMem ((VOID *)(UINTN)Addr, Pages * EFI_PAGE_SIZE);
+  mUfs->Trl = (UTP_TRD *)ALIGN_VALUE ((UINTN)Addr, UFS_TRD_ALIGN);
 
-  // 命令描述符区：每槽 1KB（128 对齐）
   mUfs->CmdDescStride = 1024;
   Pages = EFI_SIZE_TO_PAGES (Nutrs * mUfs->CmdDescStride + UFS_TRD_ALIGN);
-  Status = gBS->AllocatePages (AllocateAnyPages, EfiBootServicesData, Pages, (EFI_PHYSICAL_ADDRESS *)&mUfs->CmdDesc);
+  Addr  = 0xFFFFFFFFULL;
+  Status = gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, Pages, &Addr);
   if (EFI_ERROR (Status)) {
     return Status;
   }
-  ZeroMem (mUfs->CmdDesc, Pages * EFI_PAGE_SIZE);
-  mUfs->CmdDesc = (UINT8 *)ALIGN_VALUE ((UINTN)mUfs->CmdDesc, UFS_TRD_ALIGN);
-  ZeroMem (mUfs->CmdDesc, Nutrs * mUfs->CmdDescStride);
+  ZeroMem ((VOID *)(UINTN)Addr, Pages * EFI_PAGE_SIZE);
+  mUfs->CmdDesc = (UINT8 *)ALIGN_VALUE ((UINTN)Addr, UFS_TRD_ALIGN);
 
+  Pages = EFI_SIZE_TO_PAGES (UFS_DMA_BUF_BYTES);
+  Addr  = 0xFFFFFFFFULL;
+  Status = gBS->AllocatePages (AllocateMaxAddress, EfiBootServicesData, Pages, &Addr);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+  ZeroMem ((VOID *)(UINTN)Addr, Pages * EFI_PAGE_SIZE);
+  mUfs->DmaBuf = (UINT8 *)(UINTN)Addr;
+
+  // 按 TB710FU 实机接管顺序：先停请求队列 UTRLRSR=0，再配置 APPS SMMU SID 0x60，再装新 UTRLBA 并启动
+  UfsWrite (UFS_HC_IE_OFFSET, 0);
   UfsWrite (UFS_HC_UTRLRSR_OFFSET, 0);
+  if (EFI_ERROR (UfsWaitBit (UFS_HC_UTRLRSR_OFFSET, UFS_HC_UTRLRSR, FALSE))) {
+    UfsSetDiag ("STOP");
+    UfsWrite (UFS_HC_UTRLRSR_OFFSET, mUfs->OrigRunStop);
+    UfsWrite (UFS_HC_IE_OFFSET, mUfs->OrigIe);
+    return EFI_TIMEOUT;
+  }
+
+  if (!UfsEnsureSmmuIdentity ()) {
+    UfsSetDiag ("SMMU");
+    UfsWrite (UFS_HC_UTRLRSR_OFFSET, mUfs->OrigRunStop);
+    (VOID)UfsWaitBit (UFS_HC_UTRLRSR_OFFSET, UFS_HC_UTRLRSR, (mUfs->OrigRunStop != 0));
+    UfsWrite (UFS_HC_IE_OFFSET, mUfs->OrigIe);
+    return EFI_ACCESS_DENIED;
+  }
+
   UfsWrite (UFS_HC_UTRLBA_OFFSET, (UINT32)(UINTN)mUfs->Trl);
   UfsWrite (UFS_HC_UTRLBAU_OFFSET, (UINT32)RShiftU64 ((UINT64)(UINTN)mUfs->Trl, 32));
-  UfsWrite (UFS_HC_UTRLRSR_OFFSET, UFS_HC_UTRLRSR);
-
-  // 中断全部关闭，纯轮询
-  UfsWrite (UFS_HC_IE_OFFSET, 0);
   UfsWrite (UFS_HC_IS_OFFSET, UfsRead (UFS_HC_IS_OFFSET));
-
-  // 建链（若基座已经建好则 DP 已置位）
-  if ((UfsRead (UFS_HC_STATUS_OFFSET) & UFS_HC_HCS_DP) == 0) {
-    for (Retry = 0; Retry < 3; Retry++) {
-      if (!EFI_ERROR (UfsUicCommand (UfsUicDmeLinkStartup, 0, 0, 0))) {
-        if ((UfsRead (UFS_HC_STATUS_OFFSET) & UFS_HC_HCS_DP) != 0) {
-          break;
-        }
-      }
-      MicroSecondDelay (1000);
-    }
-
-    if ((UfsRead (UFS_HC_STATUS_OFFSET) & UFS_HC_HCS_DP) == 0) {
-      DEBUG ((DEBUG_ERROR, "Tb710fuUfs: 建链失败（HCS=0x%x）\n", UfsRead (UFS_HC_STATUS_OFFSET)));
-      return EFI_NOT_FOUND;
-    }
+  UfsWrite (UFS_HC_UTRLRSR_OFFSET, UFS_HC_UTRLRSR);
+  if (EFI_ERROR (UfsWaitBit (UFS_HC_UTRLRSR_OFFSET, UFS_HC_UTRLRSR, TRUE)) ||
+      EFI_ERROR (UfsWaitBit (UFS_HC_STATUS_OFFSET, UFS_HC_HCS_DP, TRUE)) ||
+      EFI_ERROR (UfsWaitBit (UFS_HC_STATUS_OFFSET, BIT1, TRUE)))
+  {
+    UfsSetDiag ("START");
+    UfsWrite (UFS_HC_UTRLRSR_OFFSET, 0);
+    (VOID)UfsWaitBit (UFS_HC_UTRLRSR_OFFSET, UFS_HC_UTRLRSR, FALSE);
+    UfsWrite (UFS_HC_UTRLBA_OFFSET, mUfs->OrigListLow);
+    UfsWrite (UFS_HC_UTRLBAU_OFFSET, mUfs->OrigListHigh);
+    UfsWrite (UFS_HC_UTRLRSR_OFFSET, mUfs->OrigRunStop);
+    UfsWrite (UFS_HC_IE_OFFSET, mUfs->OrigIe);
+    return EFI_TIMEOUT;
   }
 
   mUfs->LinkUp = TRUE;
   return EFI_SUCCESS;
+}
+
+STATIC
+VOID
+EFIAPI
+UfsExitBootServices (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  (VOID)Event;
+  (VOID)Context;
+  if ((mUfs != NULL) && mUfs->OrigValid) {
+    // 归还 ABL 原始 UTRLBA 并保持 UTRLRSR=1，使 macOS NativeUfs 看到 (HCE=1, HCS&0xF=0xF) 完整接管条件
+    UfsWrite (UFS_HC_IE_OFFSET, 0);
+    UfsWrite (UFS_HC_UTRLRSR_OFFSET, 0);
+    (VOID)UfsWaitBit (UFS_HC_UTRLRSR_OFFSET, UFS_HC_UTRLRSR, FALSE);
+    UfsWrite (UFS_HC_UTRLBA_OFFSET, mUfs->OrigListLow);
+    UfsWrite (UFS_HC_UTRLBAU_OFFSET, mUfs->OrigListHigh);
+    UfsWrite (UFS_HC_UTRLRSR_OFFSET, mUfs->OrigRunStop);
+    if (mUfs->OrigRunStop != 0) {
+      (VOID)UfsWaitBit (UFS_HC_UTRLRSR_OFFSET, UFS_HC_UTRLRSR, TRUE);
+      (VOID)UfsWaitBit (UFS_HC_STATUS_OFFSET, UFS_HC_HCS_DP, TRUE);
+      (VOID)UfsWaitBit (UFS_HC_STATUS_OFFSET, BIT1, TRUE);
+    }
+    UfsWrite (UFS_HC_IE_OFFSET, mUfs->OrigIe);
+  }
 }
 
 /**
@@ -765,6 +1025,8 @@ InitializeTb710fuUfs (
   UINTN                   Index;
   UINT64                  LastLba;
   UINT32                  BlockSize;
+  UINT8                   Lun;
+  UINTN                   InstalledCount;
   UINT8                   *DevicePath;
   UFS_DEVICE_PATH         *Node;
 
@@ -811,94 +1073,104 @@ InitializeTb710fuUfs (
     return EFI_SUCCESS;   // 不阻断启动
   }
 
-  Status = UfsTestUnitReady ();
-  if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_WARN, "Tb710fuUfs: TEST UNIT READY 失败 (%r)\n", Status));
-    FreePool (mUfs);
-    mUfs = NULL;
-    return EFI_SUCCESS;
-  }
+  // ABL 交接前可能将 UFS 置于 Sleep/PowerDown（返回 Sense 02/04/02），先向 WLUN 0xD0 发 START STOP UNIT (ACTIVE) 唤醒
+  (VOID)UfsWakeActive ();
+  MicroSecondDelay (10000);
 
-  Status = UfsReadCapacity (&LastLba, &BlockSize);
-  if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_WARN, "Tb710fuUfs: READ CAPACITY 失败 (%r)\n", Status));
-    FreePool (mUfs);
-    mUfs = NULL;
-    return EFI_SUCCESS;
-  }
+  // 仅探测 LUN 4（TB710FU boot_a/boot_b/vendor_boot_b/misc 所在 GPT），
+  // 并发布到专用协议 gTb710fuUfsLun4ProtocolGuid，避免 PartitionDxe/FatDxe 扫描全部安卓分区。
+  InstalledCount = 0;
+  for (Lun = 4; Lun <= 4; Lun++) {
+    TB710FU_UFS_LUN_DEV  *Dev = &mUfs->Luns[Lun];
+    UINTN                Try;
 
-  mUfs->BlockSize = BlockSize;
-  mUfs->LastLba   = LastLba;
-
-  mUfs->Media.MediaId          = 1;
-  mUfs->Media.RemovableMedia   = FALSE;
-  mUfs->Media.MediaPresent     = TRUE;
-  mUfs->Media.LogicalPartition = FALSE;
-  mUfs->Media.ReadOnly         = !mUfs->AllowWrite;
-  mUfs->Media.WriteCaching     = TRUE;
-  mUfs->Media.BlockSize        = BlockSize;
-  mUfs->Media.IoAlign          = 4;   // PRDT 数据缓冲区要求字对齐
-  mUfs->Media.LastBlock        = LastLba;
-
-  mUfs->BlockIo.Revision    = EFI_BLOCK_IO_PROTOCOL_REVISION;
-  mUfs->BlockIo.Media       = &mUfs->Media;
-  mUfs->BlockIo.Reset       = UfsReset;
-  mUfs->BlockIo.ReadBlocks  = UfsReadBlocks;
-  mUfs->BlockIo.WriteBlocks = UfsWriteBlocks;
-  mUfs->BlockIo.FlushBlocks = UfsFlushBlocks;
-
-  DevicePath = AllocateZeroPool (sizeof (UFS_DEVICE_PATH) + 4);
-  if (DevicePath != NULL) {
-    Node          = (UFS_DEVICE_PATH *)DevicePath;
-    Node->Header.Type    = MESSAGING_DEVICE_PATH;
-    Node->Header.SubType = MSG_UFS_DP;
-    WriteUnaligned16 ((UINT16 *)&Node->Header.Length[0], (UINT16)sizeof (UFS_DEVICE_PATH));
-    Node->Pun = 0;
-    Node->Lun = 0;
-    DevicePath[sizeof (UFS_DEVICE_PATH)]     = 0x7F;
-    DevicePath[sizeof (UFS_DEVICE_PATH) + 1] = 0xFF;
-    DevicePath[sizeof (UFS_DEVICE_PATH) + 2] = 0x04;
-    DevicePath[sizeof (UFS_DEVICE_PATH) + 3] = 0x00;
-  }
-
-  //
-  // BlockIo 必须无条件安装：DevicePath 只是辅助信息，不能因为它分配失败
-  // 就让整块盘消失。InstallMultipleProtocolInterfaces 不允许 NULL Guid，
-  // 所以这里拆成两次安装。
-  //
-  Status = gBS->InstallProtocolInterface (
-                  &mUfs->Handle,
-                  &gEfiBlockIoProtocolGuid,
-                  EFI_NATIVE_INTERFACE,
-                  &mUfs->BlockIo
-                  );
-  if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_ERROR, "Tb710fuUfs: 安装 BlockIo 失败 (%r)\n", Status));
-    if (DevicePath != NULL) {
-      FreePool (DevicePath);
+    // 最多重试 6 次 TUR 以清除设备可能存在的 UNIT ATTENTION / 唤醒过渡态
+    for (Try = 0; Try < 6; Try++) {
+      Status = UfsTestUnitReady (Lun);
+      if (!EFI_ERROR (Status)) {
+        break;
+      }
+      if ((mUfs->LastSk == 0x02) && (mUfs->LastAsc == 0x04) && (mUfs->LastAscq == 0x02)) {
+        (VOID)UfsWakeActive ();
+      }
+      MicroSecondDelay (10000);
     }
-    FreePool (mUfs);
-    mUfs = NULL;
-    return Status;
-  }
 
-  if (DevicePath != NULL) {
+    // 即使 TUR 仍返回 CHECK CONDITION，也尝试 READ CAPACITY(10) 以获取精确 Sense 码或直接读容量
+    Status = UfsReadCapacity (Lun, &LastLba, &BlockSize);
+    if (EFI_ERROR (Status)) {
+      MicroSecondDelay (5000);
+      Status = UfsReadCapacity (Lun, &LastLba, &BlockSize);
+    }
+    if (EFI_ERROR (Status)) {
+      CHAR8   Diag[48];
+      UINT32  Fsr = 0;
+      if (mUfs->SmmuBank != 0xFFFFFFFFU) {
+        Fsr = MmioRead32 ((UINTN)UFS_APPS_SMMU_BASE + (mUfs->SmmuPages + mUfs->SmmuBank) * 4096U + 0x58U);
+      }
+      if (mUfs->LastTimeout) {
+        AsciiSPrint (Diag, sizeof (Diag), "RC TMO IS=%x B=%u F=%x",
+                     mUfs->LastIs, mUfs->SmmuBank, Fsr);
+      } else {
+        AsciiSPrint (Diag, sizeof (Diag), "O=%x R=%x S=%x K=%x A=%02x/%02x",
+                     mUfs->LastOcs, mUfs->LastRsp, mUfs->LastSts,
+                     mUfs->LastSk, mUfs->LastAsc, mUfs->LastAscq);
+      }
+      UfsSetDiag (Diag);
+      continue;
+    }
+
+    Dev->Signature              = TB710FU_UFS_LUN_SIG;
+    Dev->Lun                    = Lun;
+    Dev->BlockSize              = BlockSize;
+    Dev->LastLba                = LastLba;
+
+    Dev->Media.MediaId          = 1 + Lun;
+    Dev->Media.RemovableMedia   = FALSE;
+    Dev->Media.MediaPresent     = TRUE;
+    Dev->Media.LogicalPartition = FALSE;
+    Dev->Media.ReadOnly         = !mUfs->AllowWrite;
+    Dev->Media.WriteCaching     = TRUE;
+    Dev->Media.BlockSize        = BlockSize;
+    Dev->Media.IoAlign          = 4;
+    Dev->Media.LastBlock        = LastLba;
+
+    Dev->BlockIo.Revision       = EFI_BLOCK_IO_PROTOCOL_REVISION;
+    Dev->BlockIo.Media          = &Dev->Media;
+    Dev->BlockIo.Reset          = UfsReset;
+    Dev->BlockIo.ReadBlocks     = UfsReadBlocks;
+    Dev->BlockIo.WriteBlocks    = UfsWriteBlocks;
+    Dev->BlockIo.FlushBlocks    = UfsFlushBlocks;
+
+    (VOID)DevicePath;
+    (VOID)Node;
     Status = gBS->InstallProtocolInterface (
-                    &mUfs->Handle,
-                    &gEfiDevicePathProtocolGuid,
+                    &Dev->Handle,
+                    &gTb710fuUfsLun4ProtocolGuid,
                     EFI_NATIVE_INTERFACE,
-                    DevicePath
+                    &Dev->BlockIo
                     );
     if (EFI_ERROR (Status)) {
-      DEBUG ((DEBUG_WARN, "Tb710fuUfs: DevicePath 安装失败 (%r)，BlockIo 仍可用\n", Status));
-      FreePool (DevicePath);
+      continue;
     }
+
+    gBS->CreateEventEx (
+           EVT_NOTIFY_SIGNAL,
+           TPL_CALLBACK,
+           UfsExitBootServices,
+           NULL,
+           &gEfiEventExitBootServicesGuid,
+           &mUfs->EbsEvent
+           );
+
+    InstalledCount++;
+    UfsSetDiag ("OK");
+    DEBUG ((DEBUG_WARN, "Tb710fuUfs: LUN4 ready blksz=%u last=0x%lx\n", BlockSize, LastLba));
   }
 
-  DEBUG ((DEBUG_INFO, "Tb710fuUfs: 块大小 %u 字节，容量 %lu MB，写%s\n",
-          BlockSize,
-          MultU64x32 (LastLba + 1, BlockSize) / (1024 * 1024),
-          mUfs->AllowWrite ? L"已启用（带回读校验）" : L"已禁用"));
+  if (InstalledCount == 0) {
+    DEBUG ((DEBUG_WARN, "Tb710fuUfs: LUN4 unavailable\n"));
+  }
 
   return EFI_SUCCESS;
 }

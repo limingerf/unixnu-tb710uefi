@@ -181,13 +181,23 @@
 //
 // ============================ 分区 / 双系统 ============================
 //
-// [EVID] A/B 槽位状态 = GPT 分区项 Attributes 的 bit0
-//        （AB_PARTITION_ATTR_SLOT_ACTIVE，AOSP hardware/qcom/bootctrl）。
+// [EVID] A/B 槽位状态 = GPT 分区项 Attributes 的字节 6（bits 55:48，
+//        AOSP hardware/qcom/bootctrl/gpt-utils.h）：
+//        bits 49:48 = priority (0..3)
+//        bit  50    = active (0x04 << 48)
+//        bits 53:51 = tries remaining (0..7)
+//        bit  54    = boot successful (0x40 << 48)
+//        bit  55    = unbootable (0x80 << 48)
+//        实机 GPT 读回：A=0x73 (active=0, succ=1), B=0x27 (active=1, tries=4)。
 // [EVID] misc 分区没有 bootloader_control（magic "BCBT" 0x42414342），
 //        只有 command = "bootonce-bootloader"。
 // [SPEC] UFS 额外需要切 boot LUN：0 = NORMAL_BOOT，1 = BACKUP_BOOT。
 //
-#define TB710FU_AB_ATTR_SLOT_ACTIVE     0x1ULL
+#define TB710FU_AB_ATTR_PRIORITY_MASK   (0x03ULL << 48)
+#define TB710FU_AB_ATTR_SLOT_ACTIVE     (0x04ULL << 48)
+#define TB710FU_AB_ATTR_RETRY_MASK      (0x07ULL << 51)
+#define TB710FU_AB_ATTR_RETRY_DEFAULT   (0x07ULL << 51)
+#define TB710FU_AB_ATTR_UNBOOTABLE      (0x80ULL << 48)
 
 //
 // 需要一起切换的 A/B 分区名前缀（与 AOSP bootctl pt_list 对齐）

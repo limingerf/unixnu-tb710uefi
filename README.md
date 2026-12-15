@@ -11,19 +11,20 @@
 
 | 项目 | 状态 |
 |---|---|
-| 全平台编译（CLANGPDB / AARCH64 / DEBUG） | ✅ 已产出 `Artifacts/SILICIUM_UEFI.fd`（3,145,728 字节，0xA7100000） |
-| 中文界面（自绘点阵字库 241 字形 / 两档字号） | ✅ 已编入 |
-| 显示（复用 ABL 扫描输出发布 GOP，3200x2000 / 32bpp） | ✅ 已编入 |
-| 电池 / 充电（PM8550B SPMI 只读，fail-closed） | ✅ 已编入；SID=7 来自主线 DTS，外设基址仍为推断 |
-| 触控（NT36532 轮询） | ✅ 已编入 |
-| 面板电源 / 背光（i2c6：AW37504 + SY7758 探测、亮度写） | ✅ 已编入，仅供阅读与调亮度；偏压寄存器不写 |
-| 按键（SPMI 采样 + SimpleTextIn/InputEx） | ✅ 已编入 |
-| UFS（自写 UFSHCI + BlockIo，含写后回读校验） | ✅ 已编入 |
-| USB CDC-ACM 串口（VID 0x2717 / PID 0x710F） | ✅ 已编入 |
-| 双系统切换（GPT SLOT_ACTIVE 位 + 安卓侧模块闭环） | ✅ 固件与模块两侧代码完成，**未实机验证** |
+| 全平台编译（CLANGPDB / AARCH64 / DEBUG） | ✅ 已产出 `Artifacts/SILICIUM_UEFI.fd`（3,145,728 字节，`0xA7100000`，SHA-256 `b0cdc54f...`） |
+| 中文界面（自绘点阵字库 + 局部脏矩形防闪烁重绘） | ✅ **已实机验证**（3200x2000 GOP，单菜单启动与 UniXNU/macOS 无缝交接） |
+| 显示（复用 ABL 扫描输出发布 GOP，3200x2000 / 32bpp） | ✅ **已实机验证** |
+| 电池 / 充电（PM8550B SPMI 只读，fail-closed） | ⚠️ 已编入；SID=7 来自主线 DTS，外设基址仍为推断，读不到时显示“不可用” |
+| 触控（NT36532 轮询，SPI4 `0x00A90000`） | ✅ **已实机验证**（`0x16` 就绪，单击选中 / 双击确认） |
+| 面板电源 / 背光（i2c6：AW37504 + SY7758 探测） | ✅ **已实机验证**（`backlight=1 id=0x63 bias=1 voutp=0x12 voutn=0x12`） |
+| 按键（SPMI 采样 + SimpleTextIn/InputEx） | ✅ **已实机验证**（音量键上下、电源键确认） |
+| UFS LUN 4 与 A/B 槽位识别（自写 UFSHCI + SMMU `SID 0x60` 直通 + `WLUN 0xD0` 唤醒） | ✅ **已实机验证**（实测 `slot active=1 count=2 ab_parts=14`，主/备 GPT CRC 校验与 Qualcomm `bit 50` 属性） |
+| USB CDC-ACM 串口（`VID 0x1209 / PID 0x0001`，`TB710FUUEFI001`） | ✅ **已实机验证**（双向交互、命令自动暂停倒计时、`ExitBootServices` 干净交接给 macOS `TB710FUCDC001`） |
+| 一键进入 EDL 9008（内联 QCOM SCM `0x01FD9000` bit 0 + `PSCI SYSTEM_RESET2`） | ✅ **已实机验证**（菜单触控与串口 `edl` 命令均实测直进 9008） |
+| 双系统切换（Qualcomm GPT `bit 50` SLOT_ACTIVE + 非活动槽 TypeGUID 交换 + 安卓侧模块闭环） | ✅ UFS 读/识别与 GPT 逻辑已实机验证；完整双槽切换闭环请结合 `Android/ksu-module/` 使用 |
 
-> 说明：以上“已编入”指代码进入最终 FD 并通过编译链接，**没有在真机上跑过**。
-> 首次上机请从 EDL（9008）备份开始，详见“风险”。
+> 说明：以上标为“**已实机验证**”的功能均已在 **TB710FU（SM8650Q-AB，`boot_b`）** 真机上完成端到端实测。
+> 首次刷机前仍建议确认 EDL（9008）可用并做好分区备份，详见“风险与已知限制”。
 
 ## 目录
 
@@ -99,7 +100,8 @@ fastboot --set-active=b
 
 ## 风险与已知限制
 
-- **未实机验证**：所有驱动只经过编译，未在 TB710FU 上跑过；首次上机建议先确认 EDL 可用。
+- **实机验证范围**：单中文 UEFI 菜单、GOP 3200x2000 显示、NT36532 触控、SPMI 按键、USB CDC-ACM 串口（`help`/`diag`/`slot`/`edl` 及 `ExitBootServices` 交接）、UFS LUN 4 唤醒与 A/B 槽位解析（`slot active=1 count=2 ab_parts=14`）、内联 SCM 进 EDL 9008 均已真机验证；首次上机仍建议先确认 EDL 可用并备份关键分区。
+- **UFS 硬件细节**：ABL 交接给 UEFI 前会将 UFS 置入低功耗 Sleep 状态（直接发 `TEST UNIT READY` 会返回 Sense `02/04/02`），本驱动在初始化阶段会先配置 Apps SMMU（`SID 0x60` 直通），并向 Well-Known LUN `0xD0` 发送 SCSI `START STOP UNIT`（`PC=1 ACTIVE`）唤醒设备后再枚举 LUN 4；A/B 槽位标志遵循 Qualcomm GPT byte 6 `bit 50`（`0x04ULL << 48`）与非活动槽 `PartitionTypeGUID` 交换规范。
 - **显示**：不自初始化面板（NT36532 双 DSI + DSC），依赖 ABL 已点亮；读回异常时拒绝发布 GOP。
   主线 DTS 已确认面板挂在 `mdss_dsi0/dsi1`（dual-DSI、sync），reset 为 TLMM 133，
   偏压 AW37504 在 i2c6@0x3e（TLMM 90/91），背光 SY7758 在 i2c6@0x2e；

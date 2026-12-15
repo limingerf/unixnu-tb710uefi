@@ -1,5 +1,5 @@
 ##
-# TB710FU 触控 DXE（NT36532 over SPI4，轮询，发布触点协议）
+# TB710FU 触控 DXE（NT36532 over TLMM GPIO SPI4，支持运行时从 vendor_boot 加载固件）
 #
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 ##
@@ -23,9 +23,10 @@
   BaseLib
   BaseMemoryLib
   DebugLib
+  IoLib
   MemoryAllocationLib
   PcdLib
-  Tb710fuSpiLib
+  PrintLib
   TimerLib
   UefiBootServicesTableLib
   UefiDriverEntryPoint
@@ -33,12 +34,11 @@
 
 [Protocols]
   gTb710fuTouchProtocolGuid         ## PRODUCES
+  gEfiSimpleFileSystemProtocolGuid  ## SOMETIMES_CONSUMES
 
 [FixedPcd]
-  gTb710fuPkgTokenSpaceGuid.PcdTouchSpiBase
-  gTb710fuPkgTokenSpaceGuid.PcdTouchSpiSize
+  gTb710fuPkgTokenSpaceGuid.PcdTlmmBase
   gTb710fuPkgTokenSpaceGuid.PcdTouchIrqGpio
-  gTb710fuPkgTokenSpaceGuid.PcdTouchSpiFrequencyHz
   gTb710fuPkgTokenSpaceGuid.PcdTouchMaxX
   gTb710fuPkgTokenSpaceGuid.PcdTouchMaxY
 

@@ -26,7 +26,7 @@
 //
 // 仲裁器 cnfg（所有权）寄存器
 //
-#define SPMI_CNFG_APID_OWNER(N)    (0x0700U + 4U * (N))
+#define SPMI_CNFG_APID_OWNER(N)    (0x0000U + 4U * (N))
 
 //
 // 观查者通道内寄存器（相对 observer 通道起点）
@@ -45,10 +45,10 @@
 #define SPMI_STATUS_DROPPED        BIT3
 
 //
-// 命令行编码（Linux pmic_arb_fmt_cmd_v2）
+// 命令行编码（SPMI arbiter v7: EXT_READL = 1, EXT_WRITEL = 0）
 //
-#define SPMI_OP_READ               0x0FU
-#define SPMI_OP_WRITE              0x0EU
+#define SPMI_OP_READ               0x01U
+#define SPMI_OP_WRITE              0x00U
 #define SPMI_OBS_WDATA0            0x0010U
 #define SPMI_OBS_WDATA1            0x0014U
 
@@ -74,9 +74,10 @@ typedef struct {
   UINT32      Version;
   UINT32      ApidCount;
   UINT16      *PpidToApid;      // SPMI_PPID_MASK + 1 项
+  UINT8       ApidWritable[SPMI_MAX_PERIPHS_V7];
 } TB710FU_SPMI_STATE;
 
-STATIC TB710FU_SPMI_STATE  mSpmi = { FALSE, 0, 0, NULL };
+STATIC TB710FU_SPMI_STATE  mSpmi = { FALSE, 0, 0, NULL, { 0 } };
 
 /**
   由 APID 求读写通道内寄存器地址（v7：0x1000 * APID）。
@@ -125,6 +126,7 @@ BuildApidMap (
   Core = (UINTN)PcdGet64 (PcdSpmiArbiterCoreBase);
   Cnfg = (UINTN)PcdGet64 (PcdSpmiOwnershipWindowBase);
   Ee   = PcdGet8 (PcdSpmiExecutionEnvironment);
+  ZeroMem (mSpmi.ApidWritable, sizeof (mSpmi.ApidWritable));
 
   for (Index = 0; Index < mSpmi.ApidCount; Index++) {
     RegVal = MmioRead32 (Core + SPMI_APID_MAP_OFFSET (Index));
@@ -132,9 +134,12 @@ BuildApidMap (
       continue;
     }
 
-    Ppid  = RegVal & SPMI_PPID_MASK;
+    Ppid  = (RegVal >> 8) & SPMI_PPID_MASK;
     Owner = MmioRead32 (Cnfg + SPMI_CNFG_APID_OWNER (Index));
     if ((Owner & SPMI_OWNER_EE_MASK) == Ee) {
+      if (Index < SPMI_MAX_PERIPHS_V7) {
+        mSpmi.ApidWritable[Index] = 1;
+      }
       if (((RegVal & SPMI_IRQ_OWNER_MASK) != 0) || (mSpmi.PpidToApid[Ppid] == SPMI_APID_INVALID)) {
         // 中断归属或所有权属于本 EE 时优先采用
         mSpmi.PpidToApid[Ppid] = (UINT16)Index;
@@ -286,7 +291,9 @@ ObserverRead (
             | ((UINT32)(Addr & 0xFF) << 4)
             | ((UINT32)(ByteCount - 1) & 0x7);
 
+  MemoryFence ();
   MmioWrite32 (Channel + SPMI_OBS_CMD, Command);
+  MemoryFence ();
 
   for (Poll = 0; Poll < SPMI_POLL_LIMIT; Poll++) {
     Status = MmioRead32 (Channel + SPMI_OBS_STATUS);
@@ -346,6 +353,10 @@ WriteChannel (
   UINTN   Poll;
   UINT32  Data;
 
+  if ((Apid >= SPMI_MAX_PERIPHS_V7) || (mSpmi.ApidWritable[Apid] == 0)) {
+    return EFI_ACCESS_DENIED;
+  }
+
   Channel = WriteChannelBase (Apid);
   if (ByteCount > 4) {
     return EFI_INVALID_PARAMETER;
@@ -357,7 +368,9 @@ WriteChannel (
   Command = ((UINT32)SPMI_OP_WRITE << 27)
             | ((UINT32)(Addr & 0xFF) << 4)
             | ((UINT32)(ByteCount - 1) & 0x7);
+  MemoryFence ();
   MmioWrite32 (Channel + SPMI_OBS_CMD, Command);
+  MemoryFence ();
 
   for (Poll = 0; Poll < SPMI_POLL_LIMIT; Poll++) {
     Status = MmioRead32 (Channel + SPMI_OBS_STATUS);

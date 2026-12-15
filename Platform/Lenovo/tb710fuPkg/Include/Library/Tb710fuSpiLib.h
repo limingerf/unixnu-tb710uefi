@@ -69,6 +69,17 @@ Tb710fuSpiTransfer (
   );
 
 /**
+  切换 SPI CPOL/CPHA 模式（Mode 0 = 0/0，Mode 3 = 1/1）。
+**/
+VOID
+EFIAPI
+Tb710fuSpiSetMode (
+  IN UINTN    Base,
+  IN BOOLEAN  Cpol,
+  IN BOOLEAN  Cpha
+  );
+
+/**
   查询初始化是否成功过。
 **/
 BOOLEAN

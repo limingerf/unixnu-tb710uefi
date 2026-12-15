@@ -55,18 +55,7 @@ typedef struct {
 } TB710FU_VENDOR_PATH_NODE;
 #pragma pack()
 
-STATIC
-VOID
-EFIAPI
-NoopNotify (
-  IN EFI_EVENT Event,
-  IN VOID      *Context
-  )
-{
-  // 事件只用于唤醒 WaitForEvent，不需要动作
-}
-
-STATIC EFI_GUID  mVendorGuid = { 0xEFCE7BDE, 0xD696, 0x493A, { 0x95, 0x12, 0x0F, 0xC1, 0xA0, 0xC7, 0x91, 0x11 } };
+STATIC EFI_GUID  mVendorGuid = { 0xD7F58A0E, 0xBED2, 0x4B5A, { 0xBB, 0x43, 0x8A, 0xB2, 0x3D, 0xD0, 0xE2, 0xB0 } };
 
 STATIC TB710FU_KEY_PROTOCOL     mKeyProtocol;
 STATIC EFI_SIMPLE_TEXT_INPUT_PROTOCOL     mSimpleTextIn;
@@ -83,12 +72,21 @@ STATIC BOOLEAN                  mSamplingActive;
 // 按键队列：把边沿放进小环形缓冲，供 SimpleTextIn 的 WaitForKey 消费。
 //
 #define KEY_QUEUE_DEPTH  8
-STATIC EFI_KEY_DATA  mKeyQueue[KEY_QUEUE_DEPTH];
-STATIC UINTN         mKeyQueueHead;
-STATIC UINTN         mKeyQueueTail;
+#define MAX_KEY_NOTIFIES 8
+
+typedef struct {
+  BOOLEAN                  Used;
+  EFI_KEY_DATA             KeyData;
+  EFI_KEY_NOTIFY_FUNCTION  Callback;
+} TB710FU_KEY_NOTIFY_ENTRY;
+
+STATIC EFI_KEY_DATA              mKeyQueue[KEY_QUEUE_DEPTH];
+STATIC UINTN                     mKeyQueueHead;
+STATIC UINTN                     mKeyQueueTail;
+STATIC TB710FU_KEY_NOTIFY_ENTRY  mKeyNotifies[MAX_KEY_NOTIFIES];
 
 /**
-  把一次按键事件压入队列并触发 WaitForKey 事件。
+  把一次按键事件压入队列并触发 WaitForKey 事件与已注册的 KeyNotify。
 **/
 STATIC
 VOID
@@ -97,15 +95,20 @@ QueueKey (
   IN CHAR16 UnicodeChar
   )
 {
-  UINTN Slot;
+  UINTN         Slot;
+  EFI_KEY_DATA  EventData;
 
+  ZeroMem (&EventData, sizeof (EventData));
+  EventData.Key.ScanCode    = ScanCode;
+  EventData.Key.UnicodeChar = UnicodeChar;
+
+  // 不触发 SiliciumPkg 的 KeyNotify（避免在 Tb710fuMenu 按音量上后 BDS 再次弹出英文 BootManagerMenuApp）
   Slot = (mKeyQueueHead + 1) % KEY_QUEUE_DEPTH;
   if (Slot == mKeyQueueTail) {
     return;  // 队列满，丢弃最旧事件由消费者负责
   }
 
-  mKeyQueue[mKeyQueueHead].Key.ScanCode    = ScanCode;
-  mKeyQueue[mKeyQueueHead].Key.UnicodeChar = UnicodeChar;
+  mKeyQueue[mKeyQueueHead] = EventData;
   mKeyQueueHead = Slot;
 
   if (mWaitEvent != NULL) {
@@ -286,11 +289,20 @@ PollKeys (
     mState.VolumeUp   = Raw.VolumeUp;
     mState.VolumeDown = Raw.VolumeDown;
     mSequence++;
-    if (mState.Power || mState.VolumeUp || mState.VolumeDown) {
-      HandleEdges (&mState);
-    }
-  } else if (mState.Power || mState.VolumeUp || mState.VolumeDown) {
-    HandleEdges (&mState);
+  }
+  HandleEdges (&mState);
+}
+
+STATIC
+VOID
+EFIAPI
+WaitForKeyNotify (
+  IN EFI_EVENT Event,
+  IN VOID      *Context
+  )
+{
+  if (mKeyQueueTail != mKeyQueueHead) {
+    gBS->SignalEvent (Event);
   }
 }
 
@@ -302,12 +314,23 @@ KeyProtocolPoll (
   OUT TB710FU_KEY_STATE    *State
   )
 {
+  BOOLEAN  Power;
+  BOOLEAN  VolumeUp;
+  BOOLEAN  VolumeDown;
+
   if (State == NULL) {
     return EFI_INVALID_PARAMETER;
   }
 
   if (!mSamplingActive) {
     return EFI_NOT_READY;
+  }
+
+  // 直接做一次实时硬件采样，避免定时器未及时触发导致按键无响应
+  if (!EFI_ERROR (SampleHardware (&Power, &VolumeUp, &VolumeDown))) {
+    mState.Power      = Power;
+    mState.VolumeUp   = VolumeUp;
+    mState.VolumeDown = VolumeDown;
   }
 
   CopyMem (State, &mState, sizeof (*State));
@@ -341,6 +364,9 @@ TextInReadKeyStroke (
 {
   EFI_KEY_DATA KeyData;
 
+  if (mKeyQueueTail == mKeyQueueHead) {
+    PollKeys (NULL, NULL);
+  }
   if (!PopKey (&KeyData)) {
     return EFI_NOT_READY;
   }
@@ -370,6 +396,9 @@ TextInExReadKeyStrokeEx (
   OUT EFI_KEY_DATA                      *KeyData
   )
 {
+  if (mKeyQueueTail == mKeyQueueHead) {
+    PollKeys (NULL, NULL);
+  }
   return PopKey (KeyData) ? EFI_SUCCESS : EFI_NOT_READY;
 }
 
@@ -394,7 +423,23 @@ TextInExRegisterNotify (
   OUT VOID                               **NotifyHandle
   )
 {
-  return EFI_UNSUPPORTED;
+  UINTN  Index;
+
+  if ((KeyData == NULL) || (KeyNotificationFunction == NULL) || (NotifyHandle == NULL)) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  for (Index = 0; Index < MAX_KEY_NOTIFIES; Index++) {
+    if (!mKeyNotifies[Index].Used) {
+      mKeyNotifies[Index].Used     = TRUE;
+      CopyMem (&mKeyNotifies[Index].KeyData, KeyData, sizeof (EFI_KEY_DATA));
+      mKeyNotifies[Index].Callback = KeyNotificationFunction;
+      *NotifyHandle                = &mKeyNotifies[Index];
+      return EFI_SUCCESS;
+    }
+  }
+
+  return EFI_OUT_OF_RESOURCES;
 }
 
 STATIC
@@ -405,7 +450,20 @@ TextInExUnregisterNotify (
   IN VOID                              *NotificationHandle
   )
 {
-  return EFI_UNSUPPORTED;
+  UINTN  Index;
+
+  if (NotificationHandle == NULL) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  for (Index = 0; Index < MAX_KEY_NOTIFIES; Index++) {
+    if (mKeyNotifies[Index].Used && (&mKeyNotifies[Index] == NotificationHandle)) {
+      ZeroMem (&mKeyNotifies[Index], sizeof (mKeyNotifies[Index]));
+      return EFI_SUCCESS;
+    }
+  }
+
+  return EFI_INVALID_PARAMETER;
 }
 
 /**
@@ -424,9 +482,9 @@ BuildDevicePath (
     return NULL;
   }
 
-  Node        = (TB710FU_VENDOR_PATH_NODE *)Path;
-  Node->Type    = 0x03;   // Hardware
-  Node->SubType = 0x05;   // Vendor
+  Node          = (TB710FU_VENDOR_PATH_NODE *)Path;
+  Node->Type    = HARDWARE_DEVICE_PATH;  // 0x01
+  Node->SubType = HW_VENDOR_DP;          // 0x04
   WriteUnaligned16 ((UINT16 *)&Node->Length[0], (UINT16)sizeof (TB710FU_VENDOR_PATH_NODE));
   CopyGuid (&Node->Guid, &mVendorGuid);
 
@@ -480,11 +538,13 @@ InitializeTb710fuKeys (
     }
   }
 
-  // WaitForKey 事件：通知型事件在投递后自动复位，正好符合按键等待语义
-  Status = gBS->CreateEvent (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, NoopNotify, NULL, &mWaitEvent);
+  // WaitForKey 事件：标准 EVT_NOTIFY_WAIT，WaitForEvent 时主动采样并唤醒
+  Status = gBS->CreateEvent (EVT_NOTIFY_WAIT, TPL_CALLBACK, WaitForKeyNotify, NULL, &mWaitEvent);
   if (EFI_ERROR (Status)) {
     mWaitEvent = NULL;
   }
+  mSimpleTextIn.WaitForKey     = mWaitEvent;
+  mSimpleTextInEx.WaitForKeyEx = mWaitEvent;
 
   if (mSamplingActive) {
     Status = gBS->CreateEvent (
