@@ -73,15 +73,19 @@ esac
 PART=/dev/block/by-name/boot$UEFI
 [ -e "$PART" ] || { log "找不到 $PART，跳过"; exit 0; }
 
-# 校验“这一槽里确实是本项目的 UEFI 固件”，三种形态任一命中即可：
+# 校验“这一槽里确实是本项目的 UEFI 固件”，四种形态任一命中即可：
 #   1) 原始 FD：FV 头签名 "_FVH" 固定在偏移 40；
 #   2) 若烧录时套了 PE 包装，则首字节是 "MZ"；
-#   3) 能搜到 ASCII 标记串（若该次构建把它放进了未压缩区）最稳。
+#   3) 能搜到 ASCII 标记串（若该次构建把它放进了未压缩区）；
+#   4) Android boot.img 包装的 gzip 压缩 FD（偏移 0 为 "ANDROID!"，偏移 4096 gzip 解压后含 "_FVH"）。
 SIG=0
 dd if="$PART" bs=1 skip=40 count=4 2>/dev/null | grep -q '_FVH' && SIG=1
 head -c 2 "$PART" 2>/dev/null | grep -q 'MZ' && SIG=1
 dd if="$PART" bs=1048576 count=8 2>/dev/null | grep -aq "$MARKER" && SIG=1
-[ "$SIG" = 1 ] || { log "$PART 既不是 FV 也不是 PE，判定不是 UniXNU 固件，跳过"; exit 0; }
+if [ "$SIG" = 0 ] && head -c 8 "$PART" 2>/dev/null | grep -q 'ANDROID!'; then
+  dd if="$PART" bs=4096 skip=1 count=1024 2>/dev/null | gzip -dc 2>/dev/null | grep -aq '_FVH' && SIG=1
+fi
+[ "$SIG" = 1 ] || { log "$PART 既不是 FV/PE 也不是含 UEFI 的 boot.img，判定不是 UniXNU 固件，跳过"; exit 0; }
 
 # 已经指向 UEFI 槽就不用重复写
 NOW=$(get_active_slot 2>/dev/null) || { log "无法访问 bootctl 或 AIDL IBootControl HAL，跳过"; exit 0; }
