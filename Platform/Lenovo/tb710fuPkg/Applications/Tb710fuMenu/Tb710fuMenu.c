@@ -1,15 +1,15 @@
 /** @file
-  TB710FU UEFI 中文设置界面。
+  TB710FU 现代 UEFI 多系统启动菜单控制器。
 
-  为什么自绘而不是用 UiApp/HII：
-    1. EDK2 的 HII 表单依赖控制台字体，中文一律显示不出来；
-    2. 平板没有键盘，交互必须适配触摸与三个物理键；
-    3. 16:10 的 3200x2000 屏用文本模式排版非常难看。
-  因此这里用 GOP 直接画像素，字库来自 Scripts/gen_chinese_font.py 生成的
-  1bpp 点阵（只包含本界面用到的字符）。
+  交互与特性：
+    - 现代 2x3 圆角玻璃卡片网格（启动菜单 / 高级工具双页切换）；
+    - 物理按键（音量上/下切换，电源键确认）与触控（单击选中，再次点击执行；页签单击直达）；
+    - 自动启动倒计时支持 unixnu.toml [boot] default / timeout，并可通过按键、触控或串口自动暂停；
+    - 完整保留 UniXNU 启动、Android A/B 切槽、Fastboot / Fastbootd / Recovery / EDL 9008、
+      槽位重设、系统与硬件信息弹窗、USB CDC-ACM 串口诊断与交互命令。
 
   GUID 复用 PcdBootManagerMenuFile 的 UiApp GUID，BDS 会把它当作
-  “启动菜单”自动执行；“启动系统”项返回 EFI_SUCCESS 让 BDS 继续走启动项。
+  “启动菜单”自动执行；“UniXNU”项返回 EFI_SUCCESS 让 BDS 继续走启动项。
 
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
@@ -28,8 +28,6 @@
 
 #include <Protocol/GraphicsOutput.h>
 #include <Protocol/SerialIo.h>
-#include <Protocol/EFIScm.h>
-#include <Protocol/scm_sip_interface.h>
 
 #include "Library/Tb710fuBootSlotLib.h"
 #include "Protocol/Tb710fuBattery.h"
@@ -37,31 +35,8 @@
 #include "Protocol/Tb710fuTouch.h"
 #include "Protocol/Tb710fuPanelPower.h"
 #include "Protocol/Tb710fuUfsBootLun.h"
-#include "Tb710fuFont.h"
 #include "Tb710fuMenuConfig.h"
-
-//
-// 配色（GOP 为 0x00RRGGBB）
-//
-#define COLOR_BG        0x000E1319
-#define COLOR_PANEL     0x0018212B
-#define COLOR_PANEL2    0x001F2A36
-#define COLOR_BORDER    0x002A3644
-#define COLOR_ACCENT    0x002F81F7
-#define COLOR_ACCENT_D  0x001B4FA0
-#define COLOR_TEXT      0x00F2F5F8
-#define COLOR_DIM       0x008FA0B2
-#define COLOR_OK        0x003FBF8F
-#define COLOR_WARN      0x00E8A33D
-#define COLOR_DANGER    0x00E05A4F
-
-#define LAYOUT_MARGIN      90
-#define LAYOUT_HEADER_H    150
-#define LAYOUT_ITEM_H      168
-#define LAYOUT_ITEM_GAP    18
-#define LAYOUT_LEFT_W      1720
-#define LAYOUT_RIGHT_X     1860
-#define LAYOUT_RIGHT_W     1250
+#include "Tb710fuMenuUi.h"
 
 #define ACTION_BOOT        TB710FU_ACTION_BOOT
 #define ACTION_PERMANENT   TB710FU_ACTION_PERMANENT
@@ -74,695 +49,37 @@
 #define ACTION_CDC         TB710FU_ACTION_CDC
 #define ACTION_REBOOT      TB710FU_ACTION_REBOOT
 #define ACTION_SHUTDOWN    TB710FU_ACTION_SHUTDOWN
-
-STATIC TB710FU_MENU_ITEM    mDefaultItems[TB710FU_MENU_MAX_ITEMS];
-STATIC TB710FU_MENU_CONFIG  mMenuConfig;
-STATIC TB710FU_MENU_ITEM    *mItems;
-STATIC UINTN                mItemCount;
+#define ACTION_OPEN_TOOLS  ((TB710FU_MENU_ACTION)0xFE)
 
 STATIC EFI_GRAPHICS_OUTPUT_PROTOCOL  *mGop;
-STATIC UINT32                        *mFb;
-STATIC UINTN                         mStride;
-STATIC UINT32                        mWidth;
-STATIC UINT32                        mHeight;
-STATIC BOOLEAN                       mBgrOrder;
+STATIC TB710FU_UI_SURFACE            mSurface;
+STATIC TB710FU_UI_STATE              mUiState;
+
+STATIC TB710FU_KEY_PROTOCOL          *mKeys;
+STATIC TB710FU_TOUCH_PROTOCOL        *mTouch;
+STATIC TB710FU_BATTERY_PROTOCOL      *mBattery;
+STATIC TB710FU_PANEL_POWER_PROTOCOL  *mPanelPower;
+STATIC EFI_SERIAL_IO_PROTOCOL        *mSerial;
+
+STATIC TB710FU_MENU_CONFIG           mMenuConfig;
+STATIC TB710FU_MENU_ACTION           mDefaultAction;
+STATIC TB710FU_SLOT_INFO             mSlotInfo;
+STATIC BOOLEAN                       mSlotOk;
+STATIC UINT8                         mAndroidSlot;
+STATIC BOOLEAN                       mAndroidSlotOk;
+STATIC BOOLEAN                       mTouchReady;
+STATIC CHAR16                        mTouchLabel[48];
+STATIC CHAR16                        mSubBuf[6][64];
+
+STATIC UINT8                         mSerialLine[64];
+STATIC UINTN                         mSerialLineLen;
+STATIC BOOLEAN                       mSerialPolling;
+STATIC BOOLEAN                       mSerialRequestedBoot;
+
+STATIC BOOLEAN                       mTouchDownLatch;
+STATIC UINT32                        mTouchDownX;
+STATIC UINT32                        mTouchDownY;
 
-STATIC TB710FU_KEY_PROTOCOL    *mKeys;
-STATIC TB710FU_TOUCH_PROTOCOL  *mTouch;
-STATIC TB710FU_BATTERY_PROTOCOL *mBattery;
-STATIC TB710FU_PANEL_POWER_PROTOCOL *mPanelPower;
-STATIC EFI_SERIAL_IO_PROTOCOL  *mSerial;
-
-STATIC UINTN    mSelected;
-STATIC UINTN    mDefaultIndex;
-STATIC TB710FU_MENU_ACTION mDefaultAction;
-STATIC UINT8    mSerialLine[64];
-STATIC UINTN    mSerialLineLen;
-STATIC BOOLEAN  mSerialPolling;
-
-STATIC VOID SerialPrint (IN CHAR8 *Text);
-STATIC VOID DoCdcTest (VOID);
-STATIC EFI_STATUS DoSlotSwitch (VOID);
-STATIC EFI_STATUS DoResetSlot (VOID);
-
-STATIC
-UINT32
-MenuItemHeight (
-  VOID
-  )
-{
-  UINT32  Available;
-  UINT32  Height;
-
-  if (mHeight <= 360) {
-    return 120;
-  }
-  if (mItemCount == 0) {
-    return 120;
-  }
-  Available = mHeight - 220U - 140U - (UINT32)(mItemCount - 1) * LAYOUT_ITEM_GAP;
-  Height    = Available / (UINT32)mItemCount;
-  if (Height > LAYOUT_ITEM_H) {
-    Height = LAYOUT_ITEM_H;
-  }
-  if (Height < 100) {
-    Height = 100;
-  }
-  return Height;
-}
-STATIC TB710FU_SLOT_INFO  mSlotInfo;
-STATIC BOOLEAN  mSlotOk;
-
-//
-// ------------------------- 基础绘制 -------------------------
-//
-STATIC
-VOID
-PutPixel (
-  IN UINT32 X,
-  IN UINT32 Y,
-  IN UINT32 Color
-  )
-{
-  if ((X >= mWidth) || (Y >= mHeight)) {
-    return;
-  }
-  if (mBgrOrder) {
-    Color = ((Color & 0x00FF0000) >> 16) | (Color & 0x0000FF00) | ((Color & 0x000000FF) << 16);
-  }
-  mFb[Y * mStride + X] = Color;
-}
-
-STATIC
-VOID
-FillRect (
-  IN UINT32 X,
-  IN UINT32 Y,
-  IN UINT32 W,
-  IN UINT32 H,
-  IN UINT32 Color
-  )
-{
-  UINT32  Row;
-  UINT32  Col;
-
-  if (mBgrOrder) {
-    Color = ((Color & 0x00FF0000) >> 16) | (Color & 0x0000FF00) | ((Color & 0x000000FF) << 16);
-  }
-
-  for (Row = 0; Row < H; Row++) {
-    UINT32 Yy = Y + Row;
-    if (Yy >= mHeight) {
-      break;
-    }
-    for (Col = 0; Col < W; Col++) {
-      UINT32 Xx = X + Col;
-      if (Xx >= mWidth) {
-        break;
-      }
-      mFb[Yy * mStride + Xx] = Color;
-    }
-  }
-}
-
-STATIC
-VOID
-FrameRect (
-  IN UINT32 X,
-  IN UINT32 Y,
-  IN UINT32 W,
-  IN UINT32 H,
-  IN UINT32 Thickness,
-  IN UINT32 Color
-  )
-{
-  FillRect (X, Y, W, Thickness, Color);
-  FillRect (X, Y + H - Thickness, W, Thickness, Color);
-  FillRect (X, Y, Thickness, H, Color);
-  FillRect (X + W - Thickness, Y, Thickness, H, Color);
-}
-
-STATIC
-CONST TB710FU_GLYPH *
-FindGlyph (
-  IN CONST TB710FU_GLYPH  *Table,
-  IN UINT32               Count,
-  IN UINT32               Codepoint
-  )
-{
-  UINT32  Low;
-  UINT32  High;
-  UINT32  Mid;
-
-  Low  = 0;
-  High = Count;
-  while (Low < High) {
-    Mid = (Low + High) / 2;
-    if (Table[Mid].Codepoint == Codepoint) {
-      return &Table[Mid];
-    }
-    if (Table[Mid].Codepoint < Codepoint) {
-      Low = Mid + 1;
-    } else {
-      High = Mid;
-    }
-  }
-
-  return NULL;
-}
-
-STATIC
-VOID
-DrawGlyph (
-  IN CONST TB710FU_GLYPH  *Glyph,
-  IN CONST UINT8          *Bitmap,
-  IN UINT32               X,
-  IN UINT32               Y,
-  IN UINT32               Color
-  )
-{
-  UINT32 RowBytes;
-  UINT32 Row;
-  UINT32 Col;
-
-  RowBytes = (Glyph->Width + 7) / 8;
-  for (Row = 0; Row < Glyph->Height; Row++) {
-    INT32       Py   = (INT32)Y + (INT32)Glyph->BearingY + (INT32)Row;
-    CONST UINT8 *Line = Bitmap + Glyph->BitmapOffset + Row * RowBytes;
-    if (Py < 0) {
-      continue;
-    }
-    for (Col = 0; Col < Glyph->Width; Col++) {
-      if ((Line[Col / 8] & (0x80 >> (Col % 8))) != 0) {
-        INT32 Px = (INT32)X + (INT32)Glyph->BearingX + (INT32)Col;
-        if (Px >= 0) {
-          PutPixel ((UINT32)Px, (UINT32)Py, Color);
-        }
-      }
-    }
-  }
-}
-
-typedef enum {
-  FONT_BODY = 0,
-  FONT_TITLE
-} FONT_KIND;
-
-STATIC
-UINT32
-NextCodepoint (
-  IN     CONST CHAR16  *Text,
-  IN OUT UINTN         *Index
-  )
-{
-  UINT32  Code;
-
-  Code = Text[*Index];
-  (*Index)++;
-  if ((Code >= 0xD800U) && (Code <= 0xDBFFU) && (Text[*Index] != 0)) {
-    UINT32  Low = Text[*Index];
-    if ((Low >= 0xDC00U) && (Low <= 0xDFFFU)) {
-      Code = 0x10000U + ((Code - 0xD800U) << 10) + (Low - 0xDC00U);
-      (*Index)++;
-    }
-  }
-  return Code;
-}
-
-STATIC
-UINT32
-WhitespaceAdvance (
-  IN UINT32     Code,
-  IN FONT_KIND  Kind
-  )
-{
-  if ((Code == 0x0020U) || (Code == 0x00A0U)) {
-    return (Kind == FONT_TITLE) ? 20U : 12U;
-  }
-  if (Code == 0x3000U) {
-    return (Kind == FONT_TITLE) ? 60U : 34U;
-  }
-  if (Code == 0x0009U) {
-    return (Kind == FONT_TITLE) ? 80U : 48U;
-  }
-  return 0;
-}
-
-STATIC
-UINT32
-TextWidth (
-  IN CONST CHAR16  *Text,
-  IN FONT_KIND     Kind
-  )
-{
-  UINTN   Index;
-  UINT32  Total;
-
-  if (Text == NULL) {
-    return 0;
-  }
-
-  Total = 0;
-  Index = 0;
-  while (Text[Index] != 0) {
-    UINT32  Code = NextCodepoint (Text, &Index);
-    UINT32  Ws   = WhitespaceAdvance (Code, Kind);
-    if (Ws != 0) {
-      Total += Ws;
-      continue;
-    }
-    CONST TB710FU_GLYPH *Glyph = (Kind == FONT_TITLE)
-                                 ? FindGlyph (gTb710fuFontTitle, TB710FU_FONT_TITLE_COUNT, Code)
-                                 : FindGlyph (gTb710fuFontBody, TB710FU_FONT_BODY_COUNT, Code);
-    Total += (Glyph != NULL) ? Glyph->Advance : (Kind == FONT_TITLE ? 30 : 20);
-  }
-
-  return Total;
-}
-
-STATIC
-VOID
-DrawText (
-  IN CONST CHAR16  *Text,
-  IN UINT32        X,
-  IN UINT32        Y,
-  IN UINT32        Color,
-  IN FONT_KIND     Kind
-  )
-{
-  UINTN   Index;
-  UINT32  PenX;
-
-  if (Text == NULL) {
-    return;
-  }
-
-  PenX  = X;
-  Index = 0;
-  while (Text[Index] != 0) {
-    UINT32  Code = NextCodepoint (Text, &Index);
-    UINT32  Ws   = WhitespaceAdvance (Code, Kind);
-    if (Ws != 0) {
-      PenX += Ws;
-      continue;
-    }
-
-    if (Kind == FONT_TITLE) {
-      CONST TB710FU_GLYPH *Glyph = FindGlyph (gTb710fuFontTitle, TB710FU_FONT_TITLE_COUNT, Code);
-      if (Glyph != NULL) {
-        DrawGlyph (Glyph, gTb710fuFontTitleBitmap, PenX, Y, Color);
-        PenX += Glyph->Advance;
-      } else {
-        FrameRect (PenX, Y, 24, 40, 2, Color);
-        PenX += 30;
-      }
-    } else {
-      CONST TB710FU_GLYPH *Glyph = FindGlyph (gTb710fuFontBody, TB710FU_FONT_BODY_COUNT, Code);
-      if (Glyph != NULL) {
-        DrawGlyph (Glyph, gTb710fuFontBodyBitmap, PenX, Y, Color);
-        PenX += Glyph->Advance;
-      } else {
-        FrameRect (PenX, Y, 16, 26, 1, Color);
-        PenX += 20;
-      }
-    }
-  }
-}
-
-STATIC
-VOID
-DrawTextRight (
-  IN CONST CHAR16 *Text,
-  IN UINT32       Right,
-  IN UINT32       Y,
-  IN UINT32       Color,
-  IN FONT_KIND    Kind
-  )
-{
-  UINT32 Width = TextWidth (Text, Kind);
-  DrawText (Text, (Right > Width) ? (Right - Width) : 0, Y, Color, Kind);
-}
-
-//
-// ------------------------- 界面 -------------------------
-//
-STATIC
-VOID
-DrawBatteryIcon (
-  IN UINT32  X,
-  IN UINT32  Y,
-  IN UINT8   Percent,
-  IN BOOLEAN Charging
-  )
-{
-  UINT32 BodyW;
-  UINT32 BodyH;
-  UINT32 FillW;
-
-  BodyW = 92;
-  BodyH = 52;
-
-  FrameRect (X, Y, BodyW, BodyH, 3, COLOR_DIM);
-  FillRect (X + BodyW, Y + 14, 8, BodyH - 28, COLOR_DIM);   // 电池正极凸起
-
-  FillW = (UINT32)((BodyW - 10) * Percent / 100);
-  FillRect (X + 5, Y + 5, FillW, BodyH - 10,
-            (Percent < 15) ? COLOR_DANGER : ((Charging) ? COLOR_OK : COLOR_ACCENT));
-
-  if (Charging) {
-    // 闪电图标：两段斜线
-    UINT32 Index;
-    for (Index = 0; Index < 22; Index++) {
-      PutPixel (X + 44 + Index / 2, Y + 12 + Index, COLOR_TEXT);
-      PutPixel (X + 52 - Index / 2, Y + 26 + Index, COLOR_TEXT);
-    }
-  }
-}
-
-STATIC
-VOID
-DrawHeader (
-  )
-{
-  CHAR16  Line[96];
-  UINT8   Percent;
-  BOOLEAN Charging;
-  BOOLEAN HasBattery;
-
-  FillRect (0, 0, mWidth, LAYOUT_HEADER_H, COLOR_PANEL);
-  FillRect (0, LAYOUT_HEADER_H - 4, mWidth, 4, COLOR_ACCENT_D);
-
-  DrawText (L"联想小新 Pad Pro GT · UEFI 设置", LAYOUT_MARGIN, 42, COLOR_TEXT, FONT_TITLE);
-
-  HasBattery = FALSE;
-  Percent    = 0;
-  Charging   = FALSE;
-  if (mBattery != NULL) {
-    TB710FU_BATTERY_INFO Info;
-    if (!EFI_ERROR (mBattery->GetInfo (mBattery, &Info))) {
-      HasBattery = TRUE;
-      Percent    = Info.Percent;
-      Charging   = (Info.ChargeState == Tb710fuChargeCharging) || (Info.ChargeState == Tb710fuChargeFull);
-      UnicodeSPrint (Line, sizeof (Line), L"电池 %d%%%s", Percent,
-                     (Info.ChargeState == Tb710fuChargeCharging) ? L" · 充电中" :
-                     ((Info.ChargeState == Tb710fuChargeFull) ? L" · 已充满" :
-                      ((Info.ChargeState == Tb710fuChargeNoAdapter) ? L" · 未接电源" : L"")));
-    }
-  }
-
-  if (HasBattery) {
-    DrawBatteryIcon (mWidth - LAYOUT_MARGIN - 320, 44, Percent, Charging);
-    DrawTextRight (Line, mWidth - LAYOUT_MARGIN - 110, 52, COLOR_TEXT, FONT_BODY);
-  } else {
-    DrawTextRight (L"电池信息不可用", mWidth - LAYOUT_MARGIN, 52, COLOR_WARN, FONT_BODY);
-  }
-}
-
-STATIC
-VOID
-DrawMenuItem (
-  IN UINTN    Index,
-  IN BOOLEAN  Hot
-  )
-{
-  UINT32  X;
-  UINT32  Y;
-  UINT32  ItemW;
-  UINT32  ItemH;
-
-  if (Index >= mItemCount) {
-    return;
-  }
-
-  X     = LAYOUT_MARGIN;
-  ItemW = LAYOUT_LEFT_W;
-  ItemH = MenuItemHeight ();
-  Y     = 220 + (UINT32)Index * (ItemH + LAYOUT_ITEM_GAP);
-
-  if (Hot) {
-    FillRect (X, Y, ItemW, ItemH, COLOR_ACCENT_D);
-    FillRect (X, Y, 12, ItemH, COLOR_ACCENT);
-    FrameRect (X, Y, ItemW, ItemH, 3, COLOR_ACCENT);
-    DrawText (mItems[Index].Title, X + 60, Y + 26, COLOR_TEXT, FONT_TITLE);
-    DrawText (mItems[Index].Sub, X + 60, Y + ItemH - 56, COLOR_TEXT, FONT_BODY);
-  } else {
-    FillRect (X, Y, ItemW, ItemH, COLOR_PANEL);
-    FrameRect (X, Y, ItemW, ItemH, 2, COLOR_BORDER);
-    DrawText (mItems[Index].Title, X + 60, Y + 26, COLOR_TEXT, FONT_TITLE);
-    DrawText (mItems[Index].Sub, X + 60, Y + ItemH - 56, COLOR_DIM, FONT_BODY);
-  }
-}
-
-STATIC
-VOID
-DrawLeftPanel (
-  IN UINTN  Selected
-  )
-{
-  UINTN  Index;
-
-  for (Index = 0; Index < mItemCount; Index++) {
-    DrawMenuItem (Index, Index == Selected);
-  }
-}
-
-STATIC
-VOID
-StatusLine (
-  IN UINT32        X,
-  IN UINT32        Y,
-  IN CONST CHAR16  *Label,
-  IN CONST CHAR16  *Value,
-  IN UINT32        ValueColor
-  )
-{
-  DrawText (Label, X, Y, COLOR_DIM, FONT_BODY);
-  DrawText (Value, X + 360, Y, ValueColor, FONT_BODY);
-}
-
-STATIC
-VOID
-DrawRightPanel (
-  )
-{
-  UINT32  X;
-  UINT32  Y;
-  CHAR16  Buffer[96];
-  UINT32  LineH;
-  UINT8   Other;
-
-  X     = LAYOUT_RIGHT_X;
-  Y     = 220;
-  LineH = 66;
-
-  FillRect (X, Y, LAYOUT_RIGHT_W, 1098, COLOR_PANEL);
-  FrameRect (X, Y, LAYOUT_RIGHT_W, 1098, 2, COLOR_BORDER);
-
-  DrawText (L"系统状态", X + 40, Y + 34, COLOR_TEXT, FONT_TITLE);
-  FillRect (X + 40, Y + 118, LAYOUT_RIGHT_W - 80, 2, COLOR_BORDER);
-
-  Y += 150;
-
-  if (mSlotOk) {
-    UnicodeSPrint (Buffer, sizeof (Buffer), L"%s", Tb710fuSlotName (mSlotInfo.ActiveSlot));
-    StatusLine (X + 40, Y, L"当前活动槽", Buffer, COLOR_OK);
-    Y += LineH;
-
-    Other = (mSlotInfo.ActiveSlot == TB710FU_SLOT_A) ? TB710FU_SLOT_B :
-            ((mSlotInfo.ActiveSlot == TB710FU_SLOT_B) ? TB710FU_SLOT_A : TB710FU_SLOT_UNKNOWN);
-    UnicodeSPrint (Buffer, sizeof (Buffer), L"%s", Tb710fuSlotName (Other));
-    StatusLine (X + 40, Y, L"另一槽", Buffer, COLOR_TEXT);
-    Y += LineH;
-
-    UnicodeSPrint (Buffer, sizeof (Buffer), L"%d", mSlotInfo.AbPartitionCount);
-    StatusLine (X + 40, Y, L"检测到 A/B 分区", Buffer, COLOR_TEXT);
-    Y += LineH;
-  } else {
-    CHAR8  UfsDiag[48];
-    UINTN  DiagSize = sizeof (UfsDiag);
-    if ((gRT != NULL) &&
-        !EFI_ERROR (gRT->GetVariable (L"Tb710fuDiagUfs", &gTb710fuPkgTokenSpaceGuid, NULL, &DiagSize, UfsDiag)))
-    {
-      UfsDiag[sizeof (UfsDiag) - 1] = '\0';
-      UnicodeSPrint (Buffer, sizeof (Buffer), L"未找到 A/B (%a)", UfsDiag);
-      StatusLine (X + 40, Y, L"槽位", Buffer, COLOR_WARN);
-    } else {
-      StatusLine (X + 40, Y, L"槽位", L"未找到 A/B 分区表", COLOR_WARN);
-    }
-    Y += LineH;
-  }
-
-  Y += 12;
-  StatusLine (X + 40, Y, L"机型", L"TB710FU（骁龙 8 Gen 3）", COLOR_TEXT);
-  Y += LineH;
-  StatusLine (X + 40, Y, L"处理器", L"SM8650-Q-AB · 6 核", COLOR_TEXT);
-  Y += LineH;
-
-  if (mTouch != NULL) {
-    TB710FU_TOUCH_STATE  TouchProbe;
-    EFI_STATUS           TouchStatus;
-    TouchStatus = mTouch->Poll (mTouch, &TouchProbe);
-    UnicodeSPrint (Buffer, sizeof (Buffer), L"%s · %s",
-                   (mTouch->ControllerName != NULL) ? mTouch->ControllerName : L"未知控制器",
-                   (mTouch->FirmwareName != NULL) ? mTouch->FirmwareName : L"固件未知");
-    StatusLine (X + 40, Y, L"触控", Buffer, EFI_ERROR (TouchStatus) ? COLOR_WARN : COLOR_OK);
-  } else {
-    StatusLine (X + 40, Y, L"触控", L"未检测到控制器", COLOR_WARN);
-  }
-  Y += LineH;
-
-  StatusLine (X + 40, Y, L"按键", (mKeys != NULL) ? L"SPMI 采样就绪" : L"不可用",
-              (mKeys != NULL) ? COLOR_OK : COLOR_WARN);
-  Y += LineH;
-
-  if (mSerial != NULL) {
-    StatusLine (X + 40, Y, L"USB 串口", L"已注册 CDC-ACM", COLOR_OK);
-  } else {
-    CHAR8  CdcDiag[48];
-    UINTN  DiagSize = sizeof (CdcDiag);
-    if ((gRT != NULL) &&
-        !EFI_ERROR (gRT->GetVariable (L"Tb710fuDiagCdc", &gTb710fuPkgTokenSpaceGuid, NULL, &DiagSize, CdcDiag)))
-    {
-      CdcDiag[sizeof (CdcDiag) - 1] = '\0';
-      UnicodeSPrint (Buffer, sizeof (Buffer), L"未启用 (%a)", CdcDiag);
-      StatusLine (X + 40, Y, L"USB 串口", Buffer, COLOR_WARN);
-    } else {
-      StatusLine (X + 40, Y, L"USB 串口", L"未启用", COLOR_DIM);
-    }
-  }
-  Y += LineH;
-
-  Y += 12;
-  DrawText (L"提示", X + 40, Y, COLOR_DIM, FONT_BODY);
-  Y += 50;
-  DrawText (L"音量键上下移动，电源键确认；", X + 40, Y, COLOR_DIM, FONT_BODY);
-  Y += 46;
-  DrawText (L"或触屏单击选中、再点同一项确认。", X + 40, Y, COLOR_DIM, FONT_BODY);
-
-  //
-  // 右下角版本信息
-  //
-  FillRect (X + 40, Y + 120, LAYOUT_RIGHT_W - 80, 2, COLOR_BORDER);
-  DrawText (L"UniXNU · TB710FU UEFI", X + 40, Y + 140, COLOR_DIM, FONT_BODY);
-  UnicodeSPrint (Buffer, sizeof (Buffer), L"构建 %a %a", __DATE__, __TIME__);
-  DrawText (Buffer, X + 40, Y + 190, COLOR_DIM, FONT_BODY);
-  DrawText (L"仅供自研测试，不含厂商闭源组件", X + 40, Y + 240, COLOR_WARN, FONT_BODY);
-}
-
-STATIC
-UINT32
-TimeoutLeft (
-  IN UINT32  ElapsedMs,
-  IN UINT32  TimeoutMs
-  )
-{
-  if (TimeoutMs == 0) {
-    return 0xFFFFFFFF;
-  }
-  if (ElapsedMs >= TimeoutMs) {
-    return 0;
-  }
-  return (TimeoutMs - ElapsedMs + 999) / 1000;
-}
-
-STATIC
-VOID
-DrawFooter (
-  IN UINT32 SecondsLeft
-  )
-{
-  CHAR16 Buffer[96];
-
-  FillRect (0, mHeight - 90, mWidth, 90, COLOR_PANEL);
-  FillRect (0, mHeight - 90, mWidth, 3, COLOR_ACCENT_D);
-
-  DrawText (L"音量上/下：移动选择　电源键：确认　触屏：单击选中 / 双击确认", LAYOUT_MARGIN, mHeight - 62, COLOR_DIM, FONT_BODY);
-
-  if (SecondsLeft != 0xFFFFFFFF) {
-    if (mDefaultAction == ACTION_PERMANENT) {
-      UnicodeSPrint (Buffer, sizeof (Buffer), L"%d 秒后自动进入安卓", SecondsLeft);
-    } else if (mDefaultAction == ACTION_BOOT) {
-      UnicodeSPrint (Buffer, sizeof (Buffer), L"%d 秒后自动启动系统", SecondsLeft);
-    } else {
-      UnicodeSPrint (Buffer, sizeof (Buffer), L"%d 秒后自动执行", SecondsLeft);
-    }
-    DrawTextRight (Buffer, mWidth - LAYOUT_MARGIN, mHeight - 62, COLOR_WARN, FONT_BODY);
-  } else {
-    DrawTextRight (L"已暂停自动启动", mWidth - LAYOUT_MARGIN, mHeight - 62, COLOR_DIM, FONT_BODY);
-  }
-}
-
-STATIC
-VOID
-DrawConfirm (
-  IN CONST CHAR16 *Question,
-  IN BOOLEAN      YesSelected
-  )
-{
-  UINT32 BoxW;
-  UINT32 BoxH;
-  UINT32 X;
-  UINT32 Y;
-  UINT32 BtnW;
-  UINT32 BtnH;
-
-  BoxW = 1400;
-  BoxH = 520;
-  X    = (mWidth - BoxW) / 2;
-  Y    = (mHeight - BoxH) / 2;
-
-  FillRect (X, Y, BoxW, BoxH, COLOR_PANEL2);
-  FrameRect (X, Y, BoxW, BoxH, 4, COLOR_ACCENT);
-
-  DrawText (L"请确认", X + 60, Y + 50, COLOR_WARN, FONT_TITLE);
-  DrawText (Question, X + 60, Y + 170, COLOR_TEXT, FONT_TITLE);
-  DrawText (L"该操作会写入磁盘或立即重启，请谨慎选择。", X + 60, Y + 260, COLOR_DIM, FONT_BODY);
-
-  BtnW = 380;
-  BtnH = 110;
-
-  if (YesSelected) {
-    FillRect (X + 120, Y + 350, BtnW, BtnH, COLOR_DANGER);
-    DrawText (L"是，执行", X + 175, Y + 372, COLOR_TEXT, FONT_TITLE);
-    FillRect (X + 560, Y + 350, BtnW, BtnH, COLOR_PANEL);
-    FrameRect (X + 560, Y + 350, BtnW, BtnH, 2, COLOR_BORDER);
-    DrawText (L"否，返回", X + 615, Y + 372, COLOR_DIM, FONT_TITLE);
-  } else {
-    FillRect (X + 120, Y + 350, BtnW, BtnH, COLOR_PANEL);
-    FrameRect (X + 120, Y + 350, BtnW, BtnH, 2, COLOR_BORDER);
-    DrawText (L"是，执行", X + 175, Y + 372, COLOR_DIM, FONT_TITLE);
-    FillRect (X + 560, Y + 350, BtnW, BtnH, COLOR_ACCENT);
-    DrawText (L"否，返回", X + 615, Y + 372, COLOR_TEXT, FONT_TITLE);
-  }
-}
-
-STATIC
-VOID
-DrawToast (
-  IN CONST CHAR16 *Text,
-  IN UINT32       Color
-  )
-{
-  UINT32 W;
-  UINT32 X;
-  UINT32 Y;
-
-  if (mFb == NULL) {
-    return;
-  }
-
-  W = TextWidth (Text, FONT_TITLE) + 120;
-  X = (mWidth - W) / 2;
-  Y = mHeight - 260;
-
-  FillRect (X, Y, W, 110, COLOR_PANEL2);
-  FrameRect (X, Y, W, 110, 3, Color);
-  DrawText (Text, X + 60, Y + 34, Color, FONT_TITLE);
-}
-
-//
-// ------------------------- 输入 -------------------------
-//
 typedef struct {
   BOOLEAN  Power;
   BOOLEAN  VolumeUp;
@@ -771,286 +88,15 @@ typedef struct {
 
 STATIC EDGES  mLastEdges;
 
-STATIC
-VOID
-PollEdges (
-  OUT EDGES  *Now,
-  OUT BOOLEAN *TouchTap,
-  OUT UINT32  *TapX,
-  OUT UINT32  *TapY
-  )
-{
-  TB710FU_KEY_STATE   Keys;
-  TB710FU_TOUCH_STATE Touch;
-  STATIC BOOLEAN      LastDown = FALSE;
-  STATIC UINT32       DownX   = 0;
-  STATIC UINT32       DownY   = 0;
-
-  ZeroMem (Now, sizeof (*Now));
-  *TouchTap = FALSE;
-
-  if (mKeys != NULL) {
-    if (!EFI_ERROR (mKeys->Poll (mKeys, &Keys))) {
-      Now->Power      = Keys.Power;
-      Now->VolumeUp   = Keys.VolumeUp;
-      Now->VolumeDown = Keys.VolumeDown;
-    }
-  }
-
-  if (mTouch != NULL) {
-    if (!EFI_ERROR (mTouch->Poll (mTouch, &Touch))) {
-      if (Touch.Down) {
-        DownX   = Touch.X;
-        DownY   = Touch.Y;
-        LastDown = TRUE;
-      } else if (LastDown) {
-        LastDown  = FALSE;
-        *TouchTap = TRUE;
-        *TapX     = DownX * mWidth / ((Touch.MaxX != 0) ? Touch.MaxX : mWidth);
-        *TapY     = DownY * mHeight / ((Touch.MaxY != 0) ? Touch.MaxY : mHeight);
-      }
-    }
-  }
-}
-
-STATIC
-BOOLEAN
-RisingEdge (
-  IN BOOLEAN Now,
-  IN BOOLEAN Before
-  )
-{
-  return (Now && !Before);
-}
-
-/**
-  把一次“电源键/触摸”解释成确认。
-**/
-STATIC
-BOOLEAN
-ConfirmPressed (
-  IN CONST EDGES  *Now,
-  IN BOOLEAN      TouchTap
-  )
-{
-  return RisingEdge (Now->Power, mLastEdges.Power) || TouchTap;
-}
-
-STATIC
-UINTN
-HitTest (
-  IN UINT32 X,
-  IN UINT32 Y
-  )
-{
-  UINTN Index;
-
-  if ((X < LAYOUT_MARGIN) || (X > LAYOUT_MARGIN + LAYOUT_LEFT_W)) {
-    return mItemCount;
-  }
-
-  for (Index = 0; Index < mItemCount; Index++) {
-    UINT32 ItemH  = MenuItemHeight ();
-    UINT32 Top    = 220 + (UINT32)Index * (ItemH + LAYOUT_ITEM_GAP);
-    UINT32 Bottom = Top + ItemH;
-    if ((Y >= Top) && (Y < Bottom)) {
-      return Index;
-    }
-  }
-
-  return mItemCount;
-}
+STATIC VOID SerialPrint (IN CHAR8 *Text);
+STATIC VOID DoCdcTest (VOID);
+STATIC EFI_STATUS DoSlotSwitch (VOID);
+STATIC EFI_STATUS DoResetSlot (VOID);
+STATIC VOID ShowSystemInfoModal (VOID);
 
 //
-// ------------------------- 动作 -------------------------
+// ------------------------- 底层复位与 SMC -------------------------
 //
-STATIC
-VOID
-ShowSlotInfo (
-  )
-{
-  CHAR16  Text[160];
-  UINT8   Other;
-
-  if (!mSlotOk) {
-    DrawToast (L"未找到 A/B 分区表，槽位信息不可用", COLOR_DANGER);
-    gBS->Stall (3000000);
-    return;
-  }
-
-  Other = (mSlotInfo.ActiveSlot == TB710FU_SLOT_A) ? TB710FU_SLOT_B :
-          ((mSlotInfo.ActiveSlot == TB710FU_SLOT_B) ? TB710FU_SLOT_A : TB710FU_SLOT_UNKNOWN);
-  UnicodeSPrint (
-    Text,
-    sizeof (Text),
-    L"活动槽 %s，另一槽 %s，A/B 分区 %u 个",
-    Tb710fuSlotName (mSlotInfo.ActiveSlot),
-    Tb710fuSlotName (Other),
-    mSlotInfo.AbPartitionCount
-    );
-  DrawToast (Text, COLOR_TEXT);
-  gBS->Stall (4000000);
-}
-
-/**
-  以 boot 分区内容判定固件槽，返回安卓所在的另一槽。
-  不再用 GPT 活动槽猜目标：正常部署时活动槽可能已经是安卓槽。
-**/
-STATIC
-BOOLEAN
-GetAndroidSlot (
-  OUT UINT8  *AndroidSlot
-  )
-{
-  UINT8  UefiSlot;
-
-  if (AndroidSlot == NULL) {
-    return FALSE;
-  }
-  *AndroidSlot = TB710FU_SLOT_UNKNOWN;
-
-  if (EFI_ERROR (Tb710fuSlotDetectUefiSlot (&UefiSlot))) {
-    return FALSE;
-  }
-  *AndroidSlot = (UefiSlot == TB710FU_SLOT_A) ? TB710FU_SLOT_B : TB710FU_SLOT_A;
-  return TRUE;
-}
-
-/**
-  校验 A 槽确实是安卓槽。fastbootd/recovery 只能落到 A 槽，
-  若固件在 A 槽或 boot 分区无法判定，必须中止。
-**/
-STATIC
-BOOLEAN
-CheckAndroidSlotA (
-  VOID
-  )
-{
-  UINT8  AndroidSlot;
-
-  if (!mSlotOk) {
-    DrawToast (L"未找到 A/B 分区表，无法切到 A 槽", COLOR_DANGER);
-    gBS->Stall (2500000);
-    return FALSE;
-  }
-  if (!GetAndroidSlot (&AndroidSlot)) {
-    DrawToast (L"无法判定固件槽，已中止切槽", COLOR_DANGER);
-    gBS->Stall (2500000);
-    return FALSE;
-  }
-  if (AndroidSlot != TB710FU_SLOT_A) {
-    DrawToast (L"A 槽不是安卓槽，已中止切槽", COLOR_DANGER);
-    gBS->Stall (2500000);
-    return FALSE;
-  }
-  return TRUE;
-}
-
-STATIC
-EFI_STATUS
-SetSlotA (
-  VOID
-  )
-{
-  TB710FU_SLOT_APPLY_RESULT  Result;
-
-  ZeroMem (&Result, sizeof (Result));
-  if (EFI_ERROR (Tb710fuSlotSetActive (TB710FU_SLOT_A, FALSE, &Result))) {
-    DrawToast (L"切到 A 槽失败，GPT 未被修改", COLOR_DANGER);
-    gBS->Stall (2500000);
-    return EFI_DEVICE_ERROR;
-  }
-  return EFI_SUCCESS;
-}
-
-STATIC
-VOID
-ClearBcb (
-  VOID
-  )
-{
-  if (EFI_ERROR (Tb710fuBootSlotWriteBcb ("", NULL))) {
-    DEBUG ((DEBUG_ERROR, "Tb710fuMenu: 切槽失败后清除 BCB 也失败\n"));
-  }
-}
-
-STATIC
-EFI_STATUS
-BootToFastbootd (
-  VOID
-  )
-{
-  EFI_STATUS  Status;
-
-  if (!CheckAndroidSlotA ()) {
-    return EFI_NOT_FOUND;
-  }
-  // 先写 BCB，再改 GPT；BCB 失败时绝不留下半切换状态。
-  Status = Tb710fuBootSlotWriteBcb ("boot-fastboot", NULL);
-  if (EFI_ERROR (Status)) {
-    DrawToast (L"写入 misc BCB 失败，未切槽", COLOR_DANGER);
-    gBS->Stall (2500000);
-    return Status;
-  }
-  Status = SetSlotA ();
-  if (EFI_ERROR (Status)) {
-    ClearBcb ();
-    return Status;
-  }
-  DrawToast (L"重启进入 Fastbootd（A 槽）", COLOR_OK);
-  gBS->Stall (1200000);
-  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
-  return EFI_SUCCESS;
-}
-
-STATIC
-EFI_STATUS
-BootToBootloaderFastboot (
-  VOID
-  )
-{
-  EFI_STATUS  Status;
-
-  Status = Tb710fuBootSlotWriteBcb ("bootonce-bootloader", NULL);
-  if (EFI_ERROR (Status)) {
-    DrawToast (L"写入 misc BCB 失败", COLOR_DANGER);
-    gBS->Stall (2500000);
-    return Status;
-  }
-  DrawToast (L"重启进入引导器 Fastboot", COLOR_OK);
-  gBS->Stall (1200000);
-  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
-  return EFI_SUCCESS;
-}
-
-STATIC
-EFI_STATUS
-BootToRecoveryA (
-  VOID
-  )
-{
-  EFI_STATUS  Status;
-
-  if (!CheckAndroidSlotA ()) {
-    return EFI_NOT_FOUND;
-  }
-  Status = Tb710fuBootSlotWriteBcb ("boot-recovery", "recovery\n");
-  if (EFI_ERROR (Status)) {
-    DrawToast (L"写入 misc BCB 失败，未切槽", COLOR_DANGER);
-    gBS->Stall (2500000);
-    return Status;
-  }
-  Status = SetSlotA ();
-  if (EFI_ERROR (Status)) {
-    ClearBcb ();
-    return Status;
-  }
-  DrawToast (L"重启进入 Recovery（A 槽）", COLOR_OK);
-  gBS->Stall (1200000);
-  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
-  return EFI_SUCCESS;
-}
-
 STATIC
 INT64
 MenuSmc4 (
@@ -1093,36 +139,609 @@ MenuPsciColdReset (
   (VOID)MenuSmc4 (0x84000009ULL, 0, 0, 0, NULL);
 }
 
+//
+// ------------------------- 图形初始化与状态构建 -------------------------
+//
+STATIC
+EFI_STATUS
+InitGraphics (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       ShadowBytes;
+
+  Status = gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&mGop);
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  ZeroMem (&mSurface, sizeof (mSurface));
+  if (mGop->Mode->Info->PixelFormat == PixelBlueGreenRedReserved8BitPerColor) {
+    mSurface.BgrOrder = FALSE;
+  } else if (mGop->Mode->Info->PixelFormat == PixelRedGreenBlueReserved8BitPerColor) {
+    mSurface.BgrOrder = TRUE;
+  } else {
+    return EFI_UNSUPPORTED;
+  }
+
+  mSurface.Fb     = (UINT32 *)(UINTN)mGop->Mode->FrameBufferBase;
+  mSurface.Stride = mGop->Mode->Info->PixelsPerScanLine;
+  mSurface.Width  = mGop->Mode->Info->HorizontalResolution;
+  mSurface.Height = mGop->Mode->Info->VerticalResolution;
+
+  if ((mSurface.Width > 0) && (mSurface.Height > 0)) {
+    ShadowBytes       = (UINTN)mSurface.Width * (UINTN)mSurface.Height * sizeof (UINT32);
+    mSurface.ShadowFb = AllocatePool (ShadowBytes);
+  }
+
+  DEBUG ((DEBUG_INFO, "Tb710fuMenu: GOP %ux%u stride %u shadow=%a\n",
+          mSurface.Width, mSurface.Height, mSurface.Stride,
+          (mSurface.ShadowFb != NULL) ? "on" : "off"));
+  return EFI_SUCCESS;
+}
+
+STATIC
+VOID
+CleanupGraphics (
+  VOID
+  )
+{
+  if (mSurface.ShadowFb != NULL) {
+    FreePool (mSurface.ShadowFb);
+    mSurface.ShadowFb = NULL;
+  }
+}
+
+STATIC
+BOOLEAN
+GetAndroidSlot (
+  OUT UINT8  *AndroidSlot
+  )
+{
+  UINT8  UefiSlot;
+
+  if (AndroidSlot == NULL) {
+    return FALSE;
+  }
+  *AndroidSlot = TB710FU_SLOT_UNKNOWN;
+
+  if (EFI_ERROR (Tb710fuSlotDetectUefiSlot (&UefiSlot))) {
+    return FALSE;
+  }
+  *AndroidSlot = (UefiSlot == TB710FU_SLOT_A) ? TB710FU_SLOT_B : TB710FU_SLOT_A;
+  return TRUE;
+}
+
+STATIC
+VOID
+RefreshBatteryState (
+  VOID
+  )
+{
+  TB710FU_BATTERY_INFO  Info;
+
+  mUiState.HasBattery      = FALSE;
+  mUiState.BatteryPercent  = 0;
+  mUiState.BatteryMv       = 0;
+  mUiState.BatteryCharging = FALSE;
+  mUiState.BatteryFull     = FALSE;
+
+  if (mBattery != NULL) {
+    ZeroMem (&Info, sizeof (Info));
+    if (!EFI_ERROR (mBattery->GetInfo (mBattery, &Info))) {
+      mUiState.HasBattery      = TRUE;
+      mUiState.BatteryPercent  = Info.Percent;
+      mUiState.BatteryMv       = Info.VoltageMv;
+      mUiState.BatteryCharging = (Info.ChargeState == Tb710fuChargeCharging);
+      mUiState.BatteryFull     = (Info.ChargeState == Tb710fuChargeFull);
+    }
+  }
+}
+
+STATIC
+VOID
+RefreshHardwareStatus (
+  VOID
+  )
+{
+  TB710FU_TOUCH_STATE  TouchProbe;
+
+  mSlotOk        = !EFI_ERROR (Tb710fuSlotQuery (&mSlotInfo, NULL, NULL, NULL));
+  mAndroidSlotOk = mSlotOk && GetAndroidSlot (&mAndroidSlot);
+
+  mTouchReady = FALSE;
+  if (mTouch != NULL) {
+    mTouchReady = !EFI_ERROR (mTouch->Poll (mTouch, &TouchProbe));
+    UnicodeSPrint (
+      mTouchLabel,
+      sizeof (mTouchLabel),
+      L"%s",
+      (mTouch->FirmwareName != NULL) ? mTouch->FirmwareName : L"待检测"
+      );
+  } else {
+    UnicodeSPrint (mTouchLabel, sizeof (mTouchLabel), L"未检测到");
+  }
+
+  RefreshBatteryState ();
+
+  UnicodeSPrint (
+    mUiState.TopLeft,
+    sizeof (mUiState.TopLeft),
+    L"TB710FU UEFI  ·  活动槽 %s  ·  触控 %s  ·  CDC %s",
+    mSlotOk ? Tb710fuSlotName (mSlotInfo.ActiveSlot) : L"未知",
+    mTouchLabel,
+    (mSerial != NULL) ? L"就绪" : L"未启用"
+    );
+}
+
+STATIC
+CONST CHAR16 *
+ActionShortLabel (
+  IN TB710FU_MENU_ACTION  Action
+  )
+{
+  switch (Action) {
+    case ACTION_BOOT:
+      return L"UniXNU";
+    case ACTION_PERMANENT:
+      return L"Android";
+    case ACTION_FASTBOOT:
+      return L"Fastboot";
+    case ACTION_FASTBOOTD:
+      return L"Fastbootd";
+    case ACTION_RECOVERY:
+      return L"Recovery";
+    case ACTION_EDL:
+      return L"EDL 9008";
+    case ACTION_REBOOT:
+      return L"重启";
+    default:
+      return L"系统";
+  }
+}
+
+STATIC
+TB710FU_MENU_ACTION
+GetCardAction (
+  IN UINT8  Page,
+  IN UINTN  Index
+  )
+{
+  STATIC CONST TB710FU_MENU_ACTION  Page0[6] = {
+    ACTION_BOOT,
+    ACTION_PERMANENT,
+    ACTION_FASTBOOT,
+    ACTION_RECOVERY,
+    ACTION_OPEN_TOOLS,
+    ACTION_REBOOT
+  };
+  STATIC CONST TB710FU_MENU_ACTION  Page1[6] = {
+    ACTION_FASTBOOTD,
+    ACTION_EDL,
+    ACTION_RESET_SLOT,
+    ACTION_ONESHOT,
+    ACTION_CDC,
+    ACTION_SHUTDOWN
+  };
+
+  if (Index >= 6U) {
+    return ACTION_BOOT;
+  }
+  return (Page == 0) ? Page0[Index] : Page1[Index];
+}
+
+STATIC
+VOID
+BuildPageCards (
+  VOID
+  )
+{
+  BOOLEAN  SlotAIsAndroid = mAndroidSlotOk && (mAndroidSlot == TB710FU_SLOT_A);
+
+  if (mUiState.ActivePage == 0) {
+    // 0: UniXNU
+    UnicodeSPrint (mSubBuf[0], sizeof (mSubBuf[0]), L"%s",
+                   (mDefaultAction == ACTION_BOOT) ? L"就绪 · 默认启动" : L"就绪 · 启动系统");
+    mUiState.Cards[0].Title     = L"UniXNU";
+    mUiState.Cards[0].Subtitle  = mSubBuf[0];
+    mUiState.Cards[0].Icon      = UI_ICON_UNIXNU;
+    mUiState.Cards[0].IconColor = UI_COLOR_ACCENT_SOFT;
+    mUiState.Cards[0].Tone      = UI_STATUS_READY;
+    mUiState.Cards[0].Available = TRUE;
+
+    // 1: Android
+    if (mAndroidSlotOk) {
+      UnicodeSPrint (mSubBuf[1], sizeof (mSubBuf[1]), L"就绪 · 切换至槽位 %s", Tb710fuSlotName (mAndroidSlot));
+    } else {
+      UnicodeSPrint (mSubBuf[1], sizeof (mSubBuf[1]), L"不可用 · 未检出安卓槽");
+    }
+    mUiState.Cards[1].Title     = L"Android";
+    mUiState.Cards[1].Subtitle  = mSubBuf[1];
+    mUiState.Cards[1].Icon      = UI_ICON_ANDROID;
+    mUiState.Cards[1].IconColor = UI_COLOR_OK;
+    mUiState.Cards[1].Tone      = mAndroidSlotOk ? UI_STATUS_READY : UI_STATUS_DIM;
+    mUiState.Cards[1].Available = mAndroidSlotOk;
+
+    // 2: Fastboot (Bootloader)
+    UnicodeSPrint (mSubBuf[2], sizeof (mSubBuf[2]), L"%s", mSlotOk ? L"就绪 · 引导器模式" : L"不可用 · 无分区表");
+    mUiState.Cards[2].Title     = L"Fastboot";
+    mUiState.Cards[2].Subtitle  = mSubBuf[2];
+    mUiState.Cards[2].Icon      = UI_ICON_FASTBOOT;
+    mUiState.Cards[2].IconColor = UI_COLOR_INDIGO;
+    mUiState.Cards[2].Tone      = mSlotOk ? UI_STATUS_READY : UI_STATUS_DIM;
+    mUiState.Cards[2].Available = mSlotOk;
+
+    // 3: Recovery (Slot A)
+    UnicodeSPrint (mSubBuf[3], sizeof (mSubBuf[3]), L"%s",
+                   SlotAIsAndroid ? L"就绪 · A 槽恢复模式" : L"不可用 · 需 A 槽安卓");
+    mUiState.Cards[3].Title     = L"Recovery";
+    mUiState.Cards[3].Subtitle  = mSubBuf[3];
+    mUiState.Cards[3].Icon      = UI_ICON_RECOVERY;
+    mUiState.Cards[3].IconColor = UI_COLOR_WARN;
+    mUiState.Cards[3].Tone      = SlotAIsAndroid ? UI_STATUS_READY : UI_STATUS_DIM;
+    mUiState.Cards[3].Available = SlotAIsAndroid;
+
+    // 4: 高级工具
+    UnicodeSPrint (mSubBuf[4], sizeof (mSubBuf[4]), L"EDL · Fastbootd · 信息 · 关机");
+    mUiState.Cards[4].Title     = L"高级工具";
+    mUiState.Cards[4].Subtitle  = mSubBuf[4];
+    mUiState.Cards[4].Icon      = UI_ICON_TOOLS;
+    mUiState.Cards[4].IconColor = UI_COLOR_CYAN;
+    mUiState.Cards[4].Tone      = UI_STATUS_READY;
+    mUiState.Cards[4].Available = TRUE;
+
+    // 5: 重启
+    UnicodeSPrint (mSubBuf[5], sizeof (mSubBuf[5]), L"就绪 · 热重启设备");
+    mUiState.Cards[5].Title     = L"重启";
+    mUiState.Cards[5].Subtitle  = mSubBuf[5];
+    mUiState.Cards[5].Icon      = UI_ICON_REBOOT;
+    mUiState.Cards[5].IconColor = UI_COLOR_CORAL;
+    mUiState.Cards[5].Tone      = UI_STATUS_READY;
+    mUiState.Cards[5].Available = TRUE;
+  } else {
+    // Page 1: 高级工具与电源管理
+    // 0: Fastbootd (A 槽)
+    UnicodeSPrint (mSubBuf[0], sizeof (mSubBuf[0]), L"%s",
+                   SlotAIsAndroid ? L"就绪 · A 槽用户态" : L"不可用 · 需 A 槽安卓");
+    mUiState.Cards[0].Title     = L"Fastbootd";
+    mUiState.Cards[0].Subtitle  = mSubBuf[0];
+    mUiState.Cards[0].Icon      = UI_ICON_FASTBOOTD;
+    mUiState.Cards[0].IconColor = UI_COLOR_INDIGO;
+    mUiState.Cards[0].Tone      = SlotAIsAndroid ? UI_STATUS_READY : UI_STATUS_DIM;
+    mUiState.Cards[0].Available = SlotAIsAndroid;
+
+    // 1: EDL 9008
+    UnicodeSPrint (mSubBuf[1], sizeof (mSubBuf[1]), L"高通紧急下载模式");
+    mUiState.Cards[1].Title     = L"EDL 9008";
+    mUiState.Cards[1].Subtitle  = mSubBuf[1];
+    mUiState.Cards[1].Icon      = UI_ICON_EDL;
+    mUiState.Cards[1].IconColor = UI_COLOR_DANGER;
+    mUiState.Cards[1].Tone      = UI_STATUS_WARN;
+    mUiState.Cards[1].Available = TRUE;
+
+    // 2: 重设 A/B 槽位
+    UnicodeSPrint (mSubBuf[2], sizeof (mSubBuf[2]), L"%s",
+                   mSlotOk ? L"重置槽位属性并清 BCB" : L"不可用 · 无分区表");
+    mUiState.Cards[2].Title     = L"重设槽位";
+    mUiState.Cards[2].Subtitle  = mSubBuf[2];
+    mUiState.Cards[2].Icon      = UI_ICON_RESET_SLOT;
+    mUiState.Cards[2].IconColor = UI_COLOR_WARN;
+    mUiState.Cards[2].Tone      = mSlotOk ? UI_STATUS_READY : UI_STATUS_DIM;
+    mUiState.Cards[2].Available = mSlotOk;
+
+    // 3: 系统与硬件信息
+    UnicodeSPrint (mSubBuf[3], sizeof (mSubBuf[3]), L"槽位 · 电池 · 触控 · 面板");
+    mUiState.Cards[3].Title     = L"系统信息";
+    mUiState.Cards[3].Subtitle  = mSubBuf[3];
+    mUiState.Cards[3].Icon      = UI_ICON_SYSINFO;
+    mUiState.Cards[3].IconColor = UI_COLOR_CYAN;
+    mUiState.Cards[3].Tone      = UI_STATUS_READY;
+    mUiState.Cards[3].Available = TRUE;
+
+    // 4: 串口诊断
+    UnicodeSPrint (mSubBuf[4], sizeof (mSubBuf[4]), L"%s",
+                   (mSerial != NULL) ? L"就绪 · 输出至 CDC-ACM" : L"未启用 · CDC 不可用");
+    mUiState.Cards[4].Title     = L"串口诊断";
+    mUiState.Cards[4].Subtitle  = mSubBuf[4];
+    mUiState.Cards[4].Icon      = UI_ICON_SERIAL;
+    mUiState.Cards[4].IconColor = UI_COLOR_OK;
+    mUiState.Cards[4].Tone      = (mSerial != NULL) ? UI_STATUS_READY : UI_STATUS_DIM;
+    mUiState.Cards[4].Available = (mSerial != NULL);
+
+    // 5: 关机
+    UnicodeSPrint (mSubBuf[5], sizeof (mSubBuf[5]), L"安全断电关机");
+    mUiState.Cards[5].Title     = L"关机";
+    mUiState.Cards[5].Subtitle  = mSubBuf[5];
+    mUiState.Cards[5].Icon      = UI_ICON_SHUTDOWN;
+    mUiState.Cards[5].IconColor = UI_COLOR_DANGER;
+    mUiState.Cards[5].Tone      = UI_STATUS_DANGER;
+    mUiState.Cards[5].Available = TRUE;
+  }
+}
+
+STATIC
+UINT32
+TimeoutLeft (
+  IN UINT32  ElapsedMs,
+  IN UINT32  TimeoutMs
+  )
+{
+  if (TimeoutMs == 0U) {
+    return 0xFFFFFFFFU;
+  }
+  if (ElapsedMs >= TimeoutMs) {
+    return 0U;
+  }
+  return (TimeoutMs - ElapsedMs + 999U) / 1000U;
+}
+
+STATIC
+VOID
+FullRedraw (
+  IN UINT32  SecondsLeft
+  )
+{
+  mUiState.SecondsLeft = SecondsLeft;
+  UnicodeSPrint (mUiState.DefaultLabel, sizeof (mUiState.DefaultLabel), L"%s", ActionShortLabel (mDefaultAction));
+  BuildPageCards ();
+  UiRenderFull (&mSurface, &mUiState);
+}
+
+STATIC
+VOID
+ResetInputLatch (
+  VOID
+  )
+{
+  TB710FU_KEY_STATE  Keys;
+
+  mTouchDownLatch = FALSE;
+  ZeroMem (&Keys, sizeof (Keys));
+  if ((mKeys != NULL) && !EFI_ERROR (mKeys->Poll (mKeys, &Keys))) {
+    mLastEdges.Power      = Keys.Power;
+    mLastEdges.VolumeUp   = Keys.VolumeUp;
+    mLastEdges.VolumeDown = Keys.VolumeDown;
+  }
+}
+
+STATIC
+VOID
+ShowToastAndWait (
+  IN CONST CHAR16  *Text,
+  IN UINT32        Color,
+  IN UINTN         DelayMs
+  )
+{
+  if (mSurface.Fb != NULL) {
+    UiRenderToast (&mSurface, Text, Color);
+  }
+  gBS->Stall (DelayMs * 1000U);
+  ResetInputLatch ();
+}
+
+//
+// ------------------------- 输入采样 -------------------------
+//
+STATIC
+VOID
+PollEdges (
+  OUT EDGES    *Now,
+  OUT BOOLEAN  *TouchTap,
+  OUT INT32    *TapX,
+  OUT INT32    *TapY
+  )
+{
+  TB710FU_KEY_STATE    Keys;
+  TB710FU_TOUCH_STATE  Touch;
+
+  ZeroMem (Now, sizeof (*Now));
+  *TouchTap = FALSE;
+  *TapX     = 0;
+  *TapY     = 0;
+
+  if (mKeys != NULL) {
+    if (!EFI_ERROR (mKeys->Poll (mKeys, &Keys))) {
+      Now->Power      = Keys.Power;
+      Now->VolumeUp   = Keys.VolumeUp;
+      Now->VolumeDown = Keys.VolumeDown;
+    }
+  }
+
+  if (mTouch != NULL) {
+    if (!EFI_ERROR (mTouch->Poll (mTouch, &Touch))) {
+      if (!mTouchReady) {
+        mTouchReady = TRUE;
+        UnicodeSPrint (
+          mTouchLabel,
+          sizeof (mTouchLabel),
+          L"%s",
+          (mTouch->FirmwareName != NULL) ? mTouch->FirmwareName : L"已就绪"
+          );
+        UnicodeSPrint (
+          mUiState.TopLeft,
+          sizeof (mUiState.TopLeft),
+          L"TB710FU UEFI  ·  活动槽 %s  ·  触控 %s  ·  CDC %s",
+          mSlotOk ? Tb710fuSlotName (mSlotInfo.ActiveSlot) : L"未知",
+          mTouchLabel,
+          (mSerial != NULL) ? L"就绪" : L"未启用"
+          );
+        UiRedrawTopBar (&mSurface, &mUiState);
+      }
+
+      if (Touch.Down) {
+        mTouchDownX     = Touch.X;
+        mTouchDownY     = Touch.Y;
+        mTouchDownLatch = TRUE;
+      } else if (mTouchDownLatch) {
+        UINT32  MaxX = (Touch.MaxX != 0U) ? Touch.MaxX : mSurface.Width;
+        UINT32  MaxY = (Touch.MaxY != 0U) ? Touch.MaxY : mSurface.Height;
+
+        mTouchDownLatch = FALSE;
+        *TouchTap       = TRUE;
+        *TapX           = (INT32)(((UINT64)mTouchDownX * mSurface.Width) / MaxX);
+        *TapY           = (INT32)(((UINT64)mTouchDownY * mSurface.Height) / MaxY);
+      }
+    }
+  }
+}
+
+STATIC
+BOOLEAN
+RisingEdge (
+  IN BOOLEAN  Now,
+  IN BOOLEAN  Before
+  )
+{
+  return Now && !Before;
+}
+
+//
+// ------------------------- 业务动作 -------------------------
+//
+STATIC
+BOOLEAN
+CheckAndroidSlotA (
+  VOID
+  )
+{
+  UINT8  AndroidSlot;
+
+  if (!mSlotOk) {
+    ShowToastAndWait (L"未找到 A/B 分区表，无法切到 A 槽", UI_COLOR_DANGER, 2200);
+    return FALSE;
+  }
+  if (!GetAndroidSlot (&AndroidSlot)) {
+    ShowToastAndWait (L"无法判定固件槽，已中止切槽", UI_COLOR_DANGER, 2200);
+    return FALSE;
+  }
+  if (AndroidSlot != TB710FU_SLOT_A) {
+    ShowToastAndWait (L"A 槽不是安卓槽，已中止切槽", UI_COLOR_DANGER, 2200);
+    return FALSE;
+  }
+  return TRUE;
+}
+
+STATIC
+EFI_STATUS
+SetSlotA (
+  VOID
+  )
+{
+  TB710FU_SLOT_APPLY_RESULT  Result;
+
+  ZeroMem (&Result, sizeof (Result));
+  if (EFI_ERROR (Tb710fuSlotSetActive (TB710FU_SLOT_A, FALSE, &Result))) {
+    ShowToastAndWait (L"切到 A 槽失败，GPT 未被修改", UI_COLOR_DANGER, 2200);
+    return EFI_DEVICE_ERROR;
+  }
+  return EFI_SUCCESS;
+}
+
+STATIC
+VOID
+ClearBcb (
+  VOID
+  )
+{
+  if (EFI_ERROR (Tb710fuBootSlotWriteBcb ("", NULL))) {
+    DEBUG ((DEBUG_ERROR, "Tb710fuMenu: 切槽失败后清除 BCB 也失败\n"));
+  }
+}
+
+STATIC
+EFI_STATUS
+BootToFastbootd (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+
+  if (!CheckAndroidSlotA ()) {
+    return EFI_NOT_FOUND;
+  }
+  Status = Tb710fuBootSlotWriteBcb ("boot-fastboot", NULL);
+  if (EFI_ERROR (Status)) {
+    ShowToastAndWait (L"写入 misc BCB 失败，未切槽", UI_COLOR_DANGER, 2200);
+    return Status;
+  }
+  Status = SetSlotA ();
+  if (EFI_ERROR (Status)) {
+    ClearBcb ();
+    return Status;
+  }
+  ShowToastAndWait (L"重启进入 Fastbootd（A 槽）", UI_COLOR_OK, 1000);
+  MenuPsciColdReset ();
+  return EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
+BootToBootloaderFastboot (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+
+  Status = Tb710fuBootSlotWriteBcb ("bootonce-bootloader", NULL);
+  if (EFI_ERROR (Status)) {
+    ShowToastAndWait (L"写入 misc BCB 失败", UI_COLOR_DANGER, 2200);
+    return Status;
+  }
+  ShowToastAndWait (L"重启进入引导器 Fastboot", UI_COLOR_OK, 1000);
+  MenuPsciColdReset ();
+  return EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
+BootToRecoveryA (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+
+  if (!CheckAndroidSlotA ()) {
+    return EFI_NOT_FOUND;
+  }
+  Status = Tb710fuBootSlotWriteBcb ("boot-recovery", "recovery\n");
+  if (EFI_ERROR (Status)) {
+    ShowToastAndWait (L"写入 misc BCB 失败，未切槽", UI_COLOR_DANGER, 2200);
+    return Status;
+  }
+  Status = SetSlotA ();
+  if (EFI_ERROR (Status)) {
+    ClearBcb ();
+    return Status;
+  }
+  ShowToastAndWait (L"重启进入 Recovery（A 槽）", UI_COLOR_OK, 1000);
+  MenuPsciColdReset ();
+  return EFI_SUCCESS;
+}
+
 STATIC
 EFI_STATUS
 BootToEdl (
   VOID
   )
 {
-  UINT64  OldVal;
-  UINT64  NewVal;
-  UINT64  ReadFn;
-  UINT64  WriteFn;
+  UINT64  OldVal  = 0;
+  UINT64  NewVal  = 0;
+  UINT64  ReadFn  = 0xC2000501ULL;
+  UINT64  WriteFn = 0xC2000502ULL;
   UINT32  Want;
   INT64   Rc;
   INT64   Wrc;
   INT64   Rrc;
 
-  // 直接通过 QCOM_SCM_SVC_IO (0x05) 写 TCSR_BOOT_MISC_DETECT (0x01FD9000) bit0，
-  // 不依赖闭源 QCOM_SCM_PROTOCOL；实机验证配合 PSCI SYSTEM_RESET2 可稳定进 9008。
-  OldVal  = 0;
-  NewVal  = 0;
-  ReadFn  = 0xC2000501ULL;
-  WriteFn = 0xC2000502ULL;
-  Rc      = MenuSmc4 (ReadFn, 1ULL, 0x01FD9000ULL, 0, &OldVal);
+  Rc = MenuSmc4 (ReadFn, 1ULL, 0x01FD9000ULL, 0, &OldVal);
   if (Rc != 0) {
     ReadFn  = 0x82000501ULL;
     WriteFn = 0x82000502ULL;
     Rc      = MenuSmc4 (ReadFn, 1ULL, 0x01FD9000ULL, 0, &OldVal);
   }
   if (Rc != 0) {
-    DrawToast (L"SCM 拒绝 EDL 请求，留在菜单", COLOR_DANGER);
-    gBS->Stall (3000000);
+    ShowToastAndWait (L"SCM 拒绝 EDL 请求，留在菜单", UI_COLOR_DANGER, 2500);
     return EFI_DEVICE_ERROR;
   }
 
@@ -1130,101 +749,15 @@ BootToEdl (
   Wrc  = MenuSmc4 (WriteFn, 2ULL, 0x01FD9000ULL, (UINT64)Want, NULL);
   Rrc  = MenuSmc4 (ReadFn, 1ULL, 0x01FD9000ULL, 0, &NewVal);
   if ((Wrc != 0) || (Rrc != 0) || ((NewVal & 1ULL) == 0)) {
-    DrawToast (L"SCM 拒绝 EDL 请求，留在菜单", COLOR_DANGER);
-    gBS->Stall (3000000);
+    ShowToastAndWait (L"SCM 拒绝 EDL 请求，留在菜单", UI_COLOR_DANGER, 2500);
     return EFI_DEVICE_ERROR;
   }
 
-  DrawToast (L"EDL 已置位，重启进入 9008", COLOR_OK);
-  gBS->Stall (800000);
+  ShowToastAndWait (L"EDL 已置位，正在进入 9008", UI_COLOR_OK, 800);
   (VOID)MenuSmc4 (0xC4000012ULL, 0x80000000ULL, 1ULL, 0, NULL);
   (VOID)MenuSmc4 (0xC4000012ULL, 0x80000001ULL, 1ULL, 0, NULL);
   MenuPsciColdReset ();
   return EFI_SUCCESS;
-}
-
-/**
-  串口命令分发。目标动作成功后不返回（内部复位）。
-**/
-STATIC
-VOID
-SerialDispatch (
-  IN CONST CHAR8  *Command
-  )
-{
-  if ((AsciiStrCmp (Command, "help") == 0) || (AsciiStrCmp (Command, "?") == 0)) {
-    SerialPrint ("commands: fastbootd | fastboot | recovery | edl | diag | slot | resetslot | help\r\n");
-  } else if (AsciiStrCmp (Command, "fastbootd") == 0) {
-    SerialPrint ("switching slot A and writing boot-fastboot...\r\n");
-    (VOID)BootToFastbootd ();
-  } else if ((AsciiStrCmp (Command, "fastboot") == 0) || (AsciiStrCmp (Command, "bootloader") == 0)) {
-    SerialPrint ("writing bootonce-bootloader...\r\n");
-    (VOID)BootToBootloaderFastboot ();
-  } else if (AsciiStrCmp (Command, "recovery") == 0) {
-    SerialPrint ("switching slot A and writing boot-recovery...\r\n");
-    (VOID)BootToRecoveryA ();
-  } else if ((AsciiStrCmp (Command, "edl") == 0) || (AsciiStrCmp (Command, "9008") == 0)) {
-    SerialPrint ("entering EDL...\r\n");
-    (VOID)BootToEdl ();
-  } else if (AsciiStrCmp (Command, "diag") == 0) {
-    DoCdcTest ();
-  } else if (AsciiStrCmp (Command, "slot") == 0) {
-    SerialPrint ("slot info\r\n");
-    ShowSlotInfo ();
-  } else if (AsciiStrCmp (Command, "resetslot") == 0) {
-    SerialPrint ("resetting active slot and BCB...\r\n");
-    (VOID)DoResetSlot ();
-  } else if (Command[0] != '\0') {
-    SerialPrint ("unknown command; type help\r\n");
-  }
-}
-
-/**
-  每个菜单 tick 调用：非阻塞读 CDC，按行分发。
-**/
-STATIC
-VOID
-SerialPoll (
-  OUT BOOLEAN  *HandledCommand OPTIONAL
-  )
-{
-  UINT8       Ch;
-  UINTN       Size;
-
-  if (HandledCommand != NULL) {
-    *HandledCommand = FALSE;
-  }
-
-  // 主循环调用，派发命令可能阻塞数秒，防止重入。
-  if ((mSerial == NULL) || mSerialPolling) {
-    return;
-  }
-  mSerialPolling = TRUE;
-
-  for (;;) {
-    Size = 1;
-    if (EFI_ERROR (mSerial->Read (mSerial, &Size, &Ch)) || (Size == 0)) {
-      break;
-    }
-    if ((Ch == '\r') || (Ch == '\n')) {
-      if (mSerialLineLen > 0) {
-        mSerialLine[mSerialLineLen] = '\0';
-        SerialDispatch ((CHAR8 *)mSerialLine);
-        mSerialLineLen = 0;
-        if (HandledCommand != NULL) {
-          *HandledCommand = TRUE;
-        }
-      }
-    } else if ((Ch == 0x08) || (Ch == 0x7F)) {
-      if (mSerialLineLen > 0) {
-        mSerialLineLen--;
-      }
-    } else if ((Ch >= 0x20) && (Ch < 0x7F) && (mSerialLineLen + 1 < sizeof (mSerialLine))) {
-      mSerialLine[mSerialLineLen++] = Ch;
-    }
-  }
-
-  mSerialPolling = FALSE;
 }
 
 STATIC
@@ -1238,33 +771,26 @@ DoSlotSwitch (
   TB710FU_SLOT_APPLY_RESULT  Result;
 
   if (!mSlotOk) {
-    DrawToast (L"未找到 A/B 分区表，无法切换", COLOR_DANGER);
-    gBS->Stall (2000000);
+    ShowToastAndWait (L"未找到 A/B 分区表，无法切换", UI_COLOR_DANGER, 2000);
     return EFI_NOT_FOUND;
   }
-
-  // 以 boot 分区内容判定固件所在槽；检测失败时不再猜“另一槽”，避免切回自己。
   if (!GetAndroidSlot (&Target)) {
-    DrawToast (L"无法判定固件槽，已中止切换", COLOR_DANGER);
-    gBS->Stall (2500000);
+    ShowToastAndWait (L"无法判定固件槽，已中止切换", UI_COLOR_DANGER, 2200);
     return EFI_NOT_FOUND;
   }
 
   ZeroMem (&Result, sizeof (Result));
   Status = Tb710fuSlotSetActive (Target, FALSE, &Result);
   if (EFI_ERROR (Status)) {
-    DrawToast (L"切换失败，GPT 未被修改", COLOR_DANGER);
     DEBUG ((DEBUG_ERROR, "Tb710fuMenu: 切槽失败 (%r)\n", Status));
-    gBS->Stall (3000000);
+    ShowToastAndWait (L"切换失败，GPT 未被修改", UI_COLOR_DANGER, 2500);
     return Status;
   }
 
   (VOID)Tb710fuBootSlotWriteBcb ("", NULL);
-  DrawToast (L"已切到安卓槽，正在重启", COLOR_OK);
-  Tb710fuSlotQuery (&mSlotInfo, NULL, NULL, NULL);
-  gBS->Stall (1500000);
-  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
-
+  (VOID)Tb710fuSlotQuery (&mSlotInfo, NULL, NULL, NULL);
+  ShowToastAndWait (L"已切到安卓槽，正在重启", UI_COLOR_OK, 1200);
+  MenuPsciColdReset ();
   return EFI_SUCCESS;
 }
 
@@ -1278,65 +804,192 @@ DoResetSlot (
   TB710FU_SLOT_APPLY_RESULT  Result;
 
   if (!mSlotOk || (mSlotInfo.ActiveSlot == TB710FU_SLOT_UNKNOWN)) {
-    DrawToast (L"未找到 A/B 分区表，无法切换", COLOR_DANGER);
-    gBS->Stall (2000000);
+    ShowToastAndWait (L"未找到 A/B 分区表，无法重设", UI_COLOR_DANGER, 2000);
     return EFI_NOT_FOUND;
   }
 
   ZeroMem (&Result, sizeof (Result));
   Status = Tb710fuSlotSetActive (mSlotInfo.ActiveSlot, FALSE, &Result);
   if (EFI_ERROR (Status)) {
-    DrawToast (L"重设槽位失败", COLOR_DANGER);
-    gBS->Stall (2500000);
+    ShowToastAndWait (L"重设槽位失败", UI_COLOR_DANGER, 2200);
     return Status;
   }
 
   (VOID)Tb710fuBootSlotWriteBcb ("", NULL);
-  (VOID)Tb710fuSlotQuery (&mSlotInfo, NULL, NULL, NULL);
-  DrawToast (L"槽位已重设", COLOR_OK);
-  gBS->Stall (1500000);
+  RefreshHardwareStatus ();
+  ShowToastAndWait (L"槽位已重设并清除 BCB", UI_COLOR_OK, 1500);
   return EFI_SUCCESS;
 }
 
 STATIC
-EFI_STATUS
-ExecuteAction (
-  IN TB710FU_MENU_ACTION  Action
+VOID
+ShowSystemInfoModal (
+  VOID
   )
 {
-  switch (Action) {
-    case ACTION_BOOT:
-      return EFI_SUCCESS;
-    case ACTION_PERMANENT:
-      return DoSlotSwitch ();
-    case ACTION_FASTBOOTD:
-      return BootToFastbootd ();
-    case ACTION_FASTBOOT:
-      return BootToBootloaderFastboot ();
-    case ACTION_RECOVERY:
-      return BootToRecoveryA ();
-    case ACTION_EDL:
-      return BootToEdl ();
-    case ACTION_ONESHOT:
-      ShowSlotInfo ();
-      return EFI_SUCCESS;
-    case ACTION_RESET_SLOT:
-      return DoResetSlot ();
-    case ACTION_CDC:
-      DoCdcTest ();
-      return EFI_SUCCESS;
-    case ACTION_REBOOT:
-      MenuPsciColdReset ();
-      return EFI_SUCCESS;
-    case ACTION_SHUTDOWN:
-      gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
-      (VOID)MenuSmc4 (0x84000008ULL, 0, 0, 0, NULL);
-      return EFI_SUCCESS;
-    default:
-      return EFI_UNSUPPORTED;
+  TB710FU_UI_INFO_ROW            Rows[10];
+  UINTN                          Count = 0;
+  UINT8                          Other;
+  UINT8                          BootLun = 0;
+  TB710FU_UFS_BOOT_LUN_PROTOCOL  *BootLunProto;
+  TB710FU_PANEL_POWER_INFO       Panel;
+  EDGES                          Now;
+  BOOLEAN                        TouchTap;
+  INT32                          TapX;
+  INT32                          TapY;
+
+  RefreshHardwareStatus ();
+  ZeroMem (Rows, sizeof (Rows));
+
+  // 1. 机型与处理器
+  UnicodeSPrint (Rows[Count].Label, sizeof (Rows[Count].Label), L"机型 / 芯片");
+  UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"Lenovo TB710FU · SM8650Q-AB (6 核)");
+  Rows[Count].ValueColor = UI_COLOR_TEXT;
+  Count++;
+
+  // 2. 活动槽位
+  UnicodeSPrint (Rows[Count].Label, sizeof (Rows[Count].Label), L"当前活动槽");
+  if (mSlotOk) {
+    Other = (mSlotInfo.ActiveSlot == TB710FU_SLOT_A) ? TB710FU_SLOT_B :
+            ((mSlotInfo.ActiveSlot == TB710FU_SLOT_B) ? TB710FU_SLOT_A : TB710FU_SLOT_UNKNOWN);
+    if (!EFI_ERROR (gBS->LocateProtocol (&gTb710fuUfsBootLunProtocolGuid, NULL, (VOID **)&BootLunProto)) &&
+        (BootLunProto != NULL))
+    {
+      (VOID)BootLunProto->GetBootLun (BootLunProto, &BootLun);
+    }
+    UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value),
+                   L"槽位 %s（另一槽 %s · A/B 分区 %u · Boot LUN %u）",
+                   Tb710fuSlotName (mSlotInfo.ActiveSlot),
+                   Tb710fuSlotName (Other),
+                   mSlotInfo.AbPartitionCount,
+                   BootLun);
+    Rows[Count].ValueColor = UI_COLOR_OK;
+  } else {
+    CHAR8  UfsDiag[48];
+    UINTN  DiagSize = sizeof (UfsDiag);
+    if ((gRT != NULL) &&
+        !EFI_ERROR (gRT->GetVariable (L"Tb710fuDiagUfs", &gTb710fuPkgTokenSpaceGuid, NULL, &DiagSize, UfsDiag)))
+    {
+      UfsDiag[sizeof (UfsDiag) - 1] = '\0';
+      UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"未找到 A/B 分区表 (%a)", UfsDiag);
+    } else {
+      UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"未找到 A/B 分区表");
+    }
+    Rows[Count].ValueColor = UI_COLOR_WARN;
   }
+  Count++;
+
+  // 3. 安卓槽判定
+  UnicodeSPrint (Rows[Count].Label, sizeof (Rows[Count].Label), L"安卓目标槽");
+  if (mAndroidSlotOk) {
+    UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"槽位 %s（已校验固件槽分离）",
+                   Tb710fuSlotName (mAndroidSlot));
+    Rows[Count].ValueColor = UI_COLOR_OK;
+  } else {
+    UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"未检测到独立安卓槽");
+    Rows[Count].ValueColor = UI_COLOR_WARN;
+  }
+  Count++;
+
+  // 4. 电池与电压
+  UnicodeSPrint (Rows[Count].Label, sizeof (Rows[Count].Label), L"电池状态");
+  if (mUiState.HasBattery) {
+    UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"%u%% · %u mV%s",
+                   mUiState.BatteryPercent,
+                   mUiState.BatteryMv,
+                   mUiState.BatteryCharging ? L" · 充电中" : (mUiState.BatteryFull ? L" · 已充满" : L""));
+    Rows[Count].ValueColor = (mUiState.BatteryPercent < 15U) ? UI_COLOR_DANGER : UI_COLOR_OK;
+  } else {
+    UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"不可用");
+    Rows[Count].ValueColor = UI_COLOR_WARN;
+  }
+  Count++;
+
+  // 5. 触控状态
+  UnicodeSPrint (Rows[Count].Label, sizeof (Rows[Count].Label), L"触控芯片");
+  if (mTouch != NULL) {
+    UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"%s · %s",
+                   (mTouch->ControllerName != NULL) ? mTouch->ControllerName : L"Novatek NT36532",
+                   mTouchLabel);
+    Rows[Count].ValueColor = mTouchReady ? UI_COLOR_OK : UI_COLOR_WARN;
+  } else {
+    UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"未检测到控制器");
+    Rows[Count].ValueColor = UI_COLOR_WARN;
+  }
+  Count++;
+
+  // 6. 面板背光与偏压
+  UnicodeSPrint (Rows[Count].Label, sizeof (Rows[Count].Label), L"显示 / 面板");
+  if ((mPanelPower != NULL) && !EFI_ERROR (mPanelPower->GetInfo (mPanelPower, &Panel))) {
+    UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value),
+                   L"%ux%u · 背光 0x%02x · 偏压 %s",
+                   mSurface.Width, mSurface.Height,
+                   Panel.BacklightId,
+                   Panel.BiasPresent ? L"在线" : L"未识别");
+    Rows[Count].ValueColor = Panel.BacklightPresent ? UI_COLOR_OK : UI_COLOR_SUBTEXT;
+  } else {
+    UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"%ux%u · GOP 已发布",
+                   mSurface.Width, mSurface.Height);
+    Rows[Count].ValueColor = UI_COLOR_SUBTEXT;
+  }
+  Count++;
+
+  // 7. 物理按键
+  UnicodeSPrint (Rows[Count].Label, sizeof (Rows[Count].Label), L"物理按键");
+  UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"%s",
+                 (mKeys != NULL) ? L"SPMI 采样就绪" : L"不可用");
+  Rows[Count].ValueColor = (mKeys != NULL) ? UI_COLOR_OK : UI_COLOR_WARN;
+  Count++;
+
+  // 8. USB CDC 串口
+  UnicodeSPrint (Rows[Count].Label, sizeof (Rows[Count].Label), L"USB CDC 串口");
+  if (mSerial != NULL) {
+    UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"已注册 CDC-ACM (TB710FUUEFI001)");
+    Rows[Count].ValueColor = UI_COLOR_OK;
+  } else {
+    CHAR8  CdcDiag[48];
+    UINTN  DiagSize = sizeof (CdcDiag);
+    if ((gRT != NULL) &&
+        !EFI_ERROR (gRT->GetVariable (L"Tb710fuDiagCdc", &gTb710fuPkgTokenSpaceGuid, NULL, &DiagSize, CdcDiag)))
+    {
+      CdcDiag[sizeof (CdcDiag) - 1] = '\0';
+      UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"未启用 (%a)", CdcDiag);
+    } else {
+      UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"未启用");
+    }
+    Rows[Count].ValueColor = UI_COLOR_MUTED;
+  }
+  Count++;
+
+  // 9. 固件构建信息
+  UnicodeSPrint (Rows[Count].Label, sizeof (Rows[Count].Label), L"固件构建");
+  UnicodeSPrint (Rows[Count].Value, sizeof (Rows[Count].Value), L"UniXNU TB710FU · %a %a", __DATE__, __TIME__);
+  Rows[Count].ValueColor = UI_COLOR_SUBTEXT;
+  Count++;
+
+  UiRenderInfoModal (&mSurface, L"系统与硬件信息", Rows, Count, L"按任意物理键或轻触屏幕任意位置返回");
+  ResetInputLatch ();
+
+  // 立即响应任意按键或触摸关闭弹窗
+  while (TRUE) {
+    PollEdges (&Now, &TouchTap, &TapX, &TapY);
+    if (TouchTap ||
+        RisingEdge (Now.Power, mLastEdges.Power) ||
+        RisingEdge (Now.VolumeUp, mLastEdges.VolumeUp) ||
+        RisingEdge (Now.VolumeDown, mLastEdges.VolumeDown))
+    {
+      mLastEdges = Now;
+      break;
+    }
+    mLastEdges = Now;
+    gBS->Stall (15000);
+  }
+  ResetInputLatch ();
 }
 
+//
+// ------------------------- USB CDC 串口交互 -------------------------
+//
 STATIC
 VOID
 SerialPrint (
@@ -1361,41 +1014,39 @@ SerialPrint (
 STATIC
 VOID
 DoCdcTest (
+  VOID
   )
 {
-  EFI_STATUS           Status;
-  CHAR8                Buffer[4096];
-  UINTN                Size;
-  UINTN                Len;
-  TB710FU_BATTERY_INFO Battery;
-  TB710FU_PANEL_POWER_INFO Panel;
+  EFI_STATUS                     Status;
+  CHAR8                          Buffer[4096];
+  UINTN                          Size;
+  TB710FU_BATTERY_INFO           Battery;
+  TB710FU_PANEL_POWER_INFO       Panel;
+  TB710FU_UFS_BOOT_LUN_PROTOCOL  *BootLunProto;
+  UINT8                          BootLun = 0;
 
   if (mSerial == NULL) {
-    DrawToast (L"未找到串口协议（CDC 未启用）", COLOR_WARN);
-    gBS->Stall (2500000);
+    ShowToastAndWait (L"未找到串口协议（CDC 未启用）", UI_COLOR_WARN, 2000);
     return;
   }
 
   SerialPrint ("\r\n== TB710FU UEFI DIAG ==\r\n");
   if (mSlotOk) {
-    TB710FU_UFS_BOOT_LUN_PROTOCOL  *BootLunProto;
-    UINT8                          BootLun = 0;
-
     if (!EFI_ERROR (gBS->LocateProtocol (&gTb710fuUfsBootLunProtocolGuid, NULL, (VOID **)&BootLunProto)) &&
         (BootLunProto != NULL))
     {
       (VOID)BootLunProto->GetBootLun (BootLunProto, &BootLun);
     }
-    Len  = AsciiSPrint (
-             Buffer, sizeof (Buffer),
-             "slot active=%u count=%u ab_parts=%u boot_lun=%u\r\n",
-             mSlotInfo.ActiveSlot, mSlotInfo.SlotCount, mSlotInfo.AbPartitionCount, BootLun
-             );
+    AsciiSPrint (
+      Buffer, sizeof (Buffer),
+      "slot active=%u count=%u ab_parts=%u boot_lun=%u android_slot=%u\r\n",
+      mSlotInfo.ActiveSlot, mSlotInfo.SlotCount, mSlotInfo.AbPartitionCount,
+      BootLun, mAndroidSlotOk ? mAndroidSlot : 0xFFU
+      );
   } else {
-    Len  = AsciiSPrint (Buffer, sizeof (Buffer), "slot unavailable\r\n");
+    AsciiSPrint (Buffer, sizeof (Buffer), "slot unavailable\r\n");
   }
   SerialPrint (Buffer);
-  (VOID)Len;
 
   if (!mSlotOk && (gRT != NULL)) {
     CHAR8  UfsDiag[64];
@@ -1407,6 +1058,9 @@ DoCdcTest (
     }
   }
 
+  AsciiSPrint (Buffer, sizeof (Buffer), "touch: ready=%u\r\n", mTouchReady ? 1U : 0U);
+  SerialPrint (Buffer);
+
   if (mPanelPower != NULL) {
     Size   = sizeof (Buffer);
     Status = mPanelPower->GetDiag (mPanelPower, Buffer, &Size);
@@ -1415,14 +1069,13 @@ DoCdcTest (
     } else {
       SerialPrint ("panel diag failed\r\n");
     }
-    Size = sizeof (Panel);
     if (!EFI_ERROR (mPanelPower->GetInfo (mPanelPower, &Panel))) {
-      Len = AsciiSPrint (
-              Buffer, sizeof (Buffer),
-              "panel: backlight=%u id=0x%02x bias=%u voutp=0x%02x voutn=0x%02x\r\n",
-              Panel.BacklightPresent, Panel.BacklightId,
-              Panel.BiasPresent, Panel.BiasVoutP, Panel.BiasVoutN
-              );
+      AsciiSPrint (
+        Buffer, sizeof (Buffer),
+        "panel: backlight=%u id=0x%02x bias=%u voutp=0x%02x voutn=0x%02x\r\n",
+        Panel.BacklightPresent, Panel.BacklightId,
+        Panel.BiasPresent, Panel.BiasVoutP, Panel.BiasVoutN
+        );
       SerialPrint (Buffer);
     }
   } else {
@@ -1432,12 +1085,12 @@ DoCdcTest (
   if (mBattery != NULL) {
     ZeroMem (&Battery, sizeof (Battery));
     if (!EFI_ERROR (mBattery->GetInfo (mBattery, &Battery))) {
-      Len = AsciiSPrint (
-              Buffer, sizeof (Buffer),
-              "battery: %u mV %u%% estimated=%u state=%u adapter=%u\r\n",
-              Battery.VoltageMv, Battery.Percent,
-              Battery.Estimated, Battery.ChargeState, Battery.AdapterPresent
-              );
+      AsciiSPrint (
+        Buffer, sizeof (Buffer),
+        "battery: %u mV %u%% estimated=%u state=%u adapter=%u\r\n",
+        Battery.VoltageMv, Battery.Percent,
+        Battery.Estimated, Battery.ChargeState, Battery.AdapterPresent
+        );
       SerialPrint (Buffer);
     } else {
       SerialPrint ("battery: unavailable\r\n");
@@ -1449,55 +1102,260 @@ DoCdcTest (
   }
 
   SerialPrint ("== END DIAG ==\r\n");
-  DrawToast (L"诊断结果已发送到串口", COLOR_OK);
-  gBS->Stall (2000000);
+  ShowToastAndWait (L"诊断结果已发送到串口", UI_COLOR_OK, 1600);
 }
 
-//
-// ------------------------- 主流程 -------------------------
-//
 STATIC
 EFI_STATUS
-InitGraphics (
+ExecuteAction (
+  IN TB710FU_MENU_ACTION  Action
   )
 {
-  EFI_STATUS  Status;
-
-  Status = gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&mGop);
-  if (EFI_ERROR (Status)) {
-    return Status;
+  switch (Action) {
+    case ACTION_BOOT:
+      return EFI_SUCCESS;
+    case ACTION_PERMANENT:
+      return DoSlotSwitch ();
+    case ACTION_FASTBOOTD:
+      return BootToFastbootd ();
+    case ACTION_FASTBOOT:
+      return BootToBootloaderFastboot ();
+    case ACTION_RECOVERY:
+      return BootToRecoveryA ();
+    case ACTION_EDL:
+      return BootToEdl ();
+    case ACTION_ONESHOT:
+      ShowSystemInfoModal ();
+      return EFI_SUCCESS;
+    case ACTION_RESET_SLOT:
+      return DoResetSlot ();
+    case ACTION_CDC:
+      DoCdcTest ();
+      return EFI_SUCCESS;
+    case ACTION_REBOOT:
+      MenuPsciColdReset ();
+      return EFI_SUCCESS;
+    case ACTION_SHUTDOWN:
+      gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
+      (VOID)MenuSmc4 (0x84000008ULL, 0, 0, 0, NULL);
+      return EFI_SUCCESS;
+    default:
+      return EFI_UNSUPPORTED;
   }
+}
 
-  if (mGop->Mode->Info->PixelFormat == PixelBlueGreenRedReserved8BitPerColor) {
-    mBgrOrder = FALSE;
-  } else if (mGop->Mode->Info->PixelFormat == PixelRedGreenBlueReserved8BitPerColor) {
-    mBgrOrder = TRUE;
-  } else {
-    return EFI_UNSUPPORTED;
+STATIC
+BOOLEAN
+SerialDispatch (
+  IN CONST CHAR8  *Command
+  )
+{
+  if ((AsciiStrCmp (Command, "help") == 0) || (AsciiStrCmp (Command, "?") == 0)) {
+    SerialPrint ("commands: boot | android | fastbootd | fastboot | recovery | edl | diag | slot | resetslot | reboot | shutdown | help\r\n");
+    return FALSE;
+  } else if ((AsciiStrCmp (Command, "boot") == 0) || (AsciiStrCmp (Command, "xnu") == 0)) {
+    SerialPrint ("booting UniXNU...\r\n");
+    mSerialRequestedBoot = TRUE;
+    return FALSE;
+  } else if (AsciiStrCmp (Command, "android") == 0) {
+    SerialPrint ("switching to Android slot...\r\n");
+    (VOID)DoSlotSwitch ();
+    return TRUE;
+  } else if (AsciiStrCmp (Command, "fastbootd") == 0) {
+    SerialPrint ("switching slot A and writing boot-fastboot...\r\n");
+    (VOID)BootToFastbootd ();
+    return TRUE;
+  } else if ((AsciiStrCmp (Command, "fastboot") == 0) || (AsciiStrCmp (Command, "bootloader") == 0)) {
+    SerialPrint ("writing bootonce-bootloader...\r\n");
+    (VOID)BootToBootloaderFastboot ();
+    return TRUE;
+  } else if (AsciiStrCmp (Command, "recovery") == 0) {
+    SerialPrint ("switching slot A and writing boot-recovery...\r\n");
+    (VOID)BootToRecoveryA ();
+    return TRUE;
+  } else if ((AsciiStrCmp (Command, "edl") == 0) || (AsciiStrCmp (Command, "9008") == 0)) {
+    SerialPrint ("entering EDL...\r\n");
+    (VOID)BootToEdl ();
+    return TRUE;
+  } else if (AsciiStrCmp (Command, "diag") == 0) {
+    DoCdcTest ();
+    return TRUE;
+  } else if (AsciiStrCmp (Command, "slot") == 0) {
+    CHAR8  Buf[96];
+    if (mSlotOk) {
+      AsciiSPrint (Buf, sizeof (Buf), "slot active=%u ab_parts=%u android=%u\r\n",
+                   mSlotInfo.ActiveSlot, mSlotInfo.AbPartitionCount,
+                   mAndroidSlotOk ? mAndroidSlot : 0xFFU);
+    } else {
+      AsciiSPrint (Buf, sizeof (Buf), "slot unavailable\r\n");
+    }
+    SerialPrint (Buf);
+    ShowSystemInfoModal ();
+    return TRUE;
+  } else if (AsciiStrCmp (Command, "resetslot") == 0) {
+    SerialPrint ("resetting active slot and BCB...\r\n");
+    (VOID)DoResetSlot ();
+    return TRUE;
+  } else if ((AsciiStrCmp (Command, "reboot") == 0) || (AsciiStrCmp (Command, "reset") == 0)) {
+    SerialPrint ("rebooting...\r\n");
+    MenuPsciColdReset ();
+    return TRUE;
+  } else if ((AsciiStrCmp (Command, "shutdown") == 0) || (AsciiStrCmp (Command, "poweroff") == 0)) {
+    SerialPrint ("shutting down...\r\n");
+    (VOID)ExecuteAction (ACTION_SHUTDOWN);
+    return TRUE;
+  } else if (Command[0] != '\0') {
+    SerialPrint ("unknown command; type help\r\n");
   }
-
-  mFb     = (UINT32 *)(UINTN)mGop->Mode->FrameBufferBase;
-  mStride = mGop->Mode->Info->PixelsPerScanLine;
-  mWidth  = mGop->Mode->Info->HorizontalResolution;
-  mHeight = mGop->Mode->Info->VerticalResolution;
-
-  DEBUG ((DEBUG_INFO, "Tb710fuMenu: GOP %ux%u stride %u\n", mWidth, mHeight, mStride));
-  return EFI_SUCCESS;
+  return FALSE;
 }
 
 STATIC
 VOID
-Refresh (
-  IN UINT32 SecondsLeft
+SerialPoll (
+  OUT BOOLEAN  *HandledCommand OPTIONAL,
+  OUT BOOLEAN  *NeedRedraw OPTIONAL
   )
 {
-  FillRect (0, 0, mWidth, mHeight, COLOR_BG);
-  DrawHeader ();
-  DrawLeftPanel (mSelected);
-  DrawRightPanel ();
-  DrawFooter (SecondsLeft);
+  UINT8  Ch;
+  UINTN  Size;
+
+  if (HandledCommand != NULL) {
+    *HandledCommand = FALSE;
+  }
+  if (NeedRedraw != NULL) {
+    *NeedRedraw = FALSE;
+  }
+
+  if ((mSerial == NULL) || mSerialPolling) {
+    return;
+  }
+  mSerialPolling = TRUE;
+
+  for (;;) {
+    Size = 1;
+    if (EFI_ERROR (mSerial->Read (mSerial, &Size, &Ch)) || (Size == 0)) {
+      break;
+    }
+    if ((Ch == '\r') || (Ch == '\n')) {
+      if (mSerialLineLen > 0) {
+        BOOLEAN  Drew;
+        mSerialLine[mSerialLineLen] = '\0';
+        Drew                        = SerialDispatch ((CHAR8 *)mSerialLine);
+        mSerialLineLen              = 0;
+        if (HandledCommand != NULL) {
+          *HandledCommand = TRUE;
+        }
+        if (Drew && (NeedRedraw != NULL)) {
+          *NeedRedraw = TRUE;
+        }
+      }
+    } else if ((Ch == 0x08) || (Ch == 0x7F)) {
+      if (mSerialLineLen > 0) {
+        mSerialLineLen--;
+      }
+    } else if ((Ch >= 0x20) && (Ch < 0x7F) && (mSerialLineLen + 1 < sizeof (mSerialLine))) {
+      mSerialLine[mSerialLineLen++] = Ch;
+    }
+  }
+
+  mSerialPolling = FALSE;
 }
 
+STATIC
+TB710FU_MENU_ACTION
+ResolveConfiguredDefault (
+  OUT UINT8  *DefaultPage,
+  OUT UINTN  *DefaultCard
+  )
+{
+  UINTN  Idx;
+
+  *DefaultPage = 0;
+  *DefaultCard = 0;
+
+  if (!mMenuConfig.Found || (mMenuConfig.DefaultId[0] == '\0')) {
+    return ACTION_BOOT;
+  }
+
+  if ((AsciiStrCmp (mMenuConfig.DefaultId, "android") == 0) ||
+      (AsciiStrCmp (mMenuConfig.DefaultId, "permanent") == 0))
+  {
+    *DefaultPage = 0;
+    *DefaultCard = 1;
+    return ACTION_PERMANENT;
+  }
+  if ((AsciiStrCmp (mMenuConfig.DefaultId, "fastboot") == 0) ||
+      (AsciiStrCmp (mMenuConfig.DefaultId, "bootloader") == 0))
+  {
+    *DefaultPage = 0;
+    *DefaultCard = 2;
+    return ACTION_FASTBOOT;
+  }
+  if (AsciiStrCmp (mMenuConfig.DefaultId, "recovery") == 0) {
+    *DefaultPage = 0;
+    *DefaultCard = 3;
+    return ACTION_RECOVERY;
+  }
+  if (AsciiStrCmp (mMenuConfig.DefaultId, "fastbootd") == 0) {
+    *DefaultPage = 1;
+    *DefaultCard = 0;
+    return ACTION_FASTBOOTD;
+  }
+  if ((AsciiStrCmp (mMenuConfig.DefaultId, "edl") == 0) ||
+      (AsciiStrCmp (mMenuConfig.DefaultId, "9008") == 0))
+  {
+    *DefaultPage = 1;
+    *DefaultCard = 1;
+    return ACTION_EDL;
+  }
+
+  for (Idx = 0; Idx < mMenuConfig.Count; Idx++) {
+    if (AsciiStrCmp (mMenuConfig.Items[Idx].Id, mMenuConfig.DefaultId) == 0) {
+      TB710FU_MENU_ACTION  Act = mMenuConfig.Items[Idx].Action;
+      if (Act == ACTION_PERMANENT) {
+        *DefaultPage = 0;
+        *DefaultCard = 1;
+      } else if (Act == ACTION_FASTBOOT) {
+        *DefaultPage = 0;
+        *DefaultCard = 2;
+      } else if (Act == ACTION_RECOVERY) {
+        *DefaultPage = 0;
+        *DefaultCard = 3;
+      }
+      return Act;
+    }
+  }
+
+  return ACTION_BOOT;
+}
+
+STATIC
+VOID
+UpdateSelectionVisual (
+  IN UINTN  Prev,
+  IN UINTN  Next
+  )
+{
+  if (Prev == Next) {
+    return;
+  }
+  mUiState.SelectedIndex = Next;
+  if (Prev < 6U) {
+    UiRedrawCard (&mSurface, &mUiState, Prev);
+  } else {
+    UiRedrawTabs (&mSurface, &mUiState);
+  }
+  if (Next < 6U) {
+    UiRedrawCard (&mSurface, &mUiState, Next);
+  } else {
+    UiRedrawTabs (&mSurface, &mUiState);
+  }
+}
+
+//
+// ------------------------- 主入口 -------------------------
+//
 EFI_STATUS
 EFIAPI
 UefiMain (
@@ -1505,18 +1363,22 @@ UefiMain (
   IN EFI_SYSTEM_TABLE  *SystemTable
   )
 {
-  EFI_STATUS  Status;
-  UINTN       Index;
-  UINT32      ElapsedMs;
-  UINT32      TimeoutMs;
-  BOOLEAN     TouchTap;
-  UINT32      TapX;
-  UINT32      TapY;
-  EDGES       Now;
-  BOOLEAN     PendingConfirm;
-  TB710FU_MENU_ACTION PendingAction;
-  BOOLEAN     YesSelected;
-  CHAR16      Question[128];
+  EFI_STATUS           Status;
+  UINT32               ElapsedMs;
+  UINT32               TimeoutMs;
+  UINT32               LastSeconds;
+  UINT32               BatteryTickMs;
+  BOOLEAN              TouchTap;
+  INT32                TapX;
+  INT32                TapY;
+  EDGES                Now;
+  BOOLEAN              PendingConfirm;
+  TB710FU_MENU_ACTION  PendingAction;
+  BOOLEAN              YesSelected;
+  BOOLEAN              DangerConfirm;
+  CHAR16               ConfirmTitle[48];
+  CHAR16               ConfirmQuestion[128];
+  CHAR16               ConfirmDetail[128];
 
   gBS->LocateProtocol (&gEfiSerialIoProtocolGuid, NULL, (VOID **)&mSerial);
 
@@ -1531,236 +1393,344 @@ UefiMain (
   gBS->LocateProtocol (&gTb710fuBatteryProtocolGuid, NULL, (VOID **)&mBattery);
   gBS->LocateProtocol (&gTb710fuPanelPowerProtocolGuid, NULL, (VOID **)&mPanelPower);
 
-  mSlotOk = !EFI_ERROR (Tb710fuSlotQuery (&mSlotInfo, NULL, NULL, NULL));
-  mSelected = 0;
+  ZeroMem (&mUiState, sizeof (mUiState));
+  ZeroMem (&mMenuConfig, sizeof (mMenuConfig));
+  (VOID)Tb710fuMenuLoadConfig (&mMenuConfig);
+  RefreshHardwareStatus ();
 
   {
-    TB710FU_KEY_STATE    BootKeys;
-    BOOLEAN              ForceMenu;
+    TB710FU_KEY_STATE  BootKeys;
+    BOOLEAN            ForceMenu = FALSE;
+    UINT8              DefPage   = 0;
+    UINTN              DefCard   = 0;
 
-    ZeroMem (&mMenuConfig, sizeof (mMenuConfig));
-    (VOID)Tb710fuMenuLoadConfig (&mMenuConfig);
-    // 始终使用完整中文菜单项（避免 payload 的 3 项英文 unixnu.toml 覆盖掉中文菜单）
-    Tb710fuMenuDefaultItems (mDefaultItems, &mItemCount);
-    mItems = mDefaultItems;
+    mDefaultAction         = ResolveConfiguredDefault (&DefPage, &DefCard);
+    mUiState.ActivePage    = DefPage;
+    mUiState.SelectedIndex = DefCard;
 
-    ForceMenu = FALSE;
     ZeroMem (&BootKeys, sizeof (BootKeys));
     if ((mKeys != NULL) && !EFI_ERROR (mKeys->Poll (mKeys, &BootKeys))) {
       ForceMenu = BootKeys.VolumeUp || BootKeys.VolumeDown;
     }
 
-    // 开机默认直接进入唯一中文菜单：
-    //   - 按住音量键进入：不自动倒计时，等待用户手动选择；
-    //   - 否则使用 unixnu.toml 的 timeout（若过短则保底 5 秒便于操作），未配置则用 PcdMenuTimeoutSeconds。
     if (ForceMenu) {
-      TimeoutMs = 0;
+      TimeoutMs = 0U;
     } else if (mMenuConfig.HasTimeout) {
-      UINT32  Sec = (mMenuConfig.Timeout < 0) ? 0U : (UINT32)mMenuConfig.Timeout;
-      if ((Sec > 0U) && (Sec < 5U)) {
-        Sec = 5U;
+      if (mMenuConfig.Timeout < 0) {
+        TimeoutMs = 0U;
+      } else {
+        UINT32  Sec = (UINT32)mMenuConfig.Timeout;
+        if ((Sec > 0U) && (Sec < 5U)) {
+          Sec = 5U;
+        }
+        TimeoutMs = Sec * 1000U;
       }
-      TimeoutMs = Sec * 1000U;
     } else {
       TimeoutMs = (UINT32)PcdGet16 (PcdMenuTimeoutSeconds) * 1000U;
     }
-    ElapsedMs = 0;
-    mDefaultIndex  = 0;
-    mDefaultAction = mItems[mDefaultIndex].Action;
-    Refresh (TimeoutLeft (ElapsedMs, TimeoutMs));
   }
 
-  PendingConfirm = FALSE;
-  PendingAction  = ACTION_BOOT;
-  YesSelected    = FALSE;
+  ElapsedMs            = 0U;
+  BatteryTickMs        = 0U;
+  LastSeconds          = TimeoutLeft (ElapsedMs, TimeoutMs);
+  PendingConfirm       = FALSE;
+  PendingAction        = ACTION_BOOT;
+  YesSelected          = FALSE;
+  DangerConfirm        = FALSE;
+  mSerialRequestedBoot = FALSE;
+
+  FullRedraw (LastSeconds);
+  ResetInputLatch ();
 
   while (TRUE) {
+    BOOLEAN  TriggerAction = FALSE;
+
     PollEdges (&Now, &TouchTap, &TapX, &TapY);
 
     if (!PendingConfirm) {
+      UINTN  NavCount = (mUiState.ActivePage == 0) ? 6U : 7U;
+
+      // 音量下：顺移焦点
       if (RisingEdge (Now.VolumeDown, mLastEdges.VolumeDown)) {
-        UINTN    Prev = mSelected;
-        BOOLEAN  WasCounting = (TimeoutMs != 0);
-        mSelected = (mSelected + 1) % mItemCount;
-        TimeoutMs = 0;
-        ElapsedMs = 0;
-        DrawMenuItem (Prev, FALSE);
-        DrawMenuItem (mSelected, TRUE);
-        if (WasCounting) {
-          DrawFooter (0xFFFFFFFF);
+        UINTN  Prev = mUiState.SelectedIndex;
+        UINTN  Next = (Prev + 1U) % NavCount;
+        if (TimeoutMs != 0U) {
+          TimeoutMs            = 0U;
+          ElapsedMs            = 0U;
+          LastSeconds          = 0xFFFFFFFFU;
+          mUiState.SecondsLeft = 0xFFFFFFFFU;
+          UiRedrawTopBar (&mSurface, &mUiState);
         }
-      }
-      if (RisingEdge (Now.VolumeUp, mLastEdges.VolumeUp)) {
-        UINTN    Prev = mSelected;
-        BOOLEAN  WasCounting = (TimeoutMs != 0);
-        mSelected = (mSelected == 0) ? mItemCount - 1 : mSelected - 1;
-        TimeoutMs = 0;
-        ElapsedMs = 0;
-        DrawMenuItem (Prev, FALSE);
-        DrawMenuItem (mSelected, TRUE);
-        if (WasCounting) {
-          DrawFooter (0xFFFFFFFF);
-        }
+        UpdateSelectionVisual (Prev, Next);
       }
 
+      // 音量上：逆移焦点
+      if (RisingEdge (Now.VolumeUp, mLastEdges.VolumeUp)) {
+        UINTN  Prev = mUiState.SelectedIndex;
+        UINTN  Next = (Prev == 0U) ? (NavCount - 1U) : (Prev - 1U);
+        if (TimeoutMs != 0U) {
+          TimeoutMs            = 0U;
+          ElapsedMs            = 0U;
+          LastSeconds          = 0xFFFFFFFFU;
+          mUiState.SecondsLeft = 0xFFFFFFFFU;
+          UiRedrawTopBar (&mSurface, &mUiState);
+        }
+        UpdateSelectionVisual (Prev, Next);
+      }
+
+      // 触控点击：先测顶部页签，再测 6 张卡片
       if (TouchTap) {
-        Index = HitTest (TapX, TapY);
-        if (Index < mItemCount) {
-          BOOLEAN  WasCounting = (TimeoutMs != 0);
-          TimeoutMs = 0;
-          ElapsedMs = 0;
-          if (Index != mSelected) {
-            UINTN  Prev = mSelected;
-            mSelected = Index;
-            DrawMenuItem (Prev, FALSE);
-            DrawMenuItem (mSelected, TRUE);
-            if (WasCounting) {
-              DrawFooter (0xFFFFFFFF);
-            }
-            TouchTap = FALSE;  // 单击选中，不立即执行
-          } else {
-            if (WasCounting) {
-              DrawFooter (0xFFFFFFFF);
-            }
-            TouchTap = TRUE;   // 再次点击当前选中项确认执行
+        TB710FU_UI_RECT  Tab0;
+        TB710FU_UI_RECT  Tab1;
+        UINTN            HitIdx = 6U;
+        UINTN            Idx;
+
+        if (TimeoutMs != 0U) {
+          TimeoutMs            = 0U;
+          ElapsedMs            = 0U;
+          LastSeconds          = 0xFFFFFFFFU;
+          mUiState.SecondsLeft = 0xFFFFFFFFU;
+          UiRedrawTopBar (&mSurface, &mUiState);
+        }
+
+        UiGetTabRect (&mSurface, 0, &Tab0);
+        UiGetTabRect (&mSurface, 1, &Tab1);
+        if (UiRectContains (&Tab0, TapX, TapY)) {
+          if (mUiState.ActivePage != 0) {
+            mUiState.ActivePage    = 0;
+            mUiState.SelectedIndex = 0;
+            FullRedraw (0xFFFFFFFFU);
+          }
+        } else if (UiRectContains (&Tab1, TapX, TapY)) {
+          if (mUiState.ActivePage != 1) {
+            mUiState.ActivePage    = 1;
+            mUiState.SelectedIndex = 0;
+            FullRedraw (0xFFFFFFFFU);
           }
         } else {
-          TouchTap = FALSE;
+          for (Idx = 0; Idx < 6U; Idx++) {
+            TB710FU_UI_RECT  CardR;
+            UiGetCardRect (&mSurface, Idx, &CardR);
+            if (UiRectContains (&CardR, TapX, TapY)) {
+              HitIdx = Idx;
+              break;
+            }
+          }
+          if (HitIdx < 6U) {
+            if (HitIdx != mUiState.SelectedIndex) {
+              UpdateSelectionVisual (mUiState.SelectedIndex, HitIdx);
+            } else {
+              TriggerAction = TRUE;  // 再次点击当前选中卡片确认执行
+            }
+          }
         }
       }
 
-      if (ConfirmPressed (&Now, TouchTap)) {
-        TimeoutMs = 0;
-        ElapsedMs = 0;
-        PendingAction = mItems[mSelected].Action;
+      if (RisingEdge (Now.Power, mLastEdges.Power)) {
+        if (TimeoutMs != 0U) {
+          TimeoutMs   = 0U;
+          ElapsedMs   = 0U;
+          LastSeconds = 0xFFFFFFFFU;
+        }
+        TriggerAction = TRUE;
+      }
+
+      if (TriggerAction) {
+        // 第 1 页聚焦顶部“返回启动菜单”标签时切回主菜单
+        if ((mUiState.ActivePage == 1) && (mUiState.SelectedIndex == 6U)) {
+          mUiState.ActivePage    = 0;
+          mUiState.SelectedIndex = 0;
+          FullRedraw (0xFFFFFFFFU);
+          mLastEdges = Now;
+          continue;
+        }
+
+        PendingAction = GetCardAction (mUiState.ActivePage, mUiState.SelectedIndex);
+
+        if (PendingAction == ACTION_OPEN_TOOLS) {
+          mUiState.ActivePage    = 1;
+          mUiState.SelectedIndex = 0;
+          FullRedraw (0xFFFFFFFFU);
+          mLastEdges = Now;
+          continue;
+        }
 
         if (PendingAction == ACTION_BOOT) {
           mLastEdges = Now;
+          CleanupGraphics ();
           return EFI_SUCCESS;
         }
 
-        if ((PendingAction == ACTION_PERMANENT) ||
-            (PendingAction == ACTION_RESET_SLOT) ||
+        if ((PendingAction == ACTION_RESET_SLOT) ||
+            (PendingAction == ACTION_EDL) ||
             (PendingAction == ACTION_SHUTDOWN))
         {
-          if (PendingAction == ACTION_PERMANENT) {
-            UINT8  AndroidSlot;
-
-            if (!GetAndroidSlot (&AndroidSlot)) {
-              DrawToast (L"无法判定固件槽，已中止切换", COLOR_DANGER);
-              gBS->Stall (2500000);
-              TimeoutMs = 0;
-              Refresh (0xFFFFFFFF);
-              PendingAction = ACTION_BOOT;
-              mLastEdges = Now;
-              continue;
-            }
-            UnicodeSPrint (
-              Question,
-              sizeof (Question),
-              L"切到安卓槽 %s 并重启？安卓开机后会自动切回本固件，下次重启回到本菜单。",
-              Tb710fuSlotName (AndroidSlot)
-              );
-          } else if (PendingAction == ACTION_RESET_SLOT) {
-            UnicodeSPrint (Question, sizeof (Question), L"重设 A/B 槽位状态并清除 BCB？");
+          if (PendingAction == ACTION_RESET_SLOT) {
+            UnicodeSPrint (ConfirmTitle, sizeof (ConfirmTitle), L"重设 A/B 槽位");
+            UnicodeSPrint (ConfirmQuestion, sizeof (ConfirmQuestion),
+                           L"确定重设当前槽位属性并清除 BCB？");
+            UnicodeSPrint (ConfirmDetail, sizeof (ConfirmDetail),
+                           L"将恢复活动槽优先级与重试计数，不会抹除用户数据。");
+            DangerConfirm = FALSE;
+          } else if (PendingAction == ACTION_EDL) {
+            UnicodeSPrint (ConfirmTitle, sizeof (ConfirmTitle), L"进入 EDL 9008");
+            UnicodeSPrint (ConfirmQuestion, sizeof (ConfirmQuestion),
+                           L"确定置位高通紧急下载模式并重启？");
+            UnicodeSPrint (ConfirmDetail, sizeof (ConfirmDetail),
+                           L"进入 9008 后屏幕将黑屏，可通过电脑刷机或长按电源键退出。");
+            DangerConfirm = TRUE;
           } else {
-            UnicodeSPrint (Question, sizeof (Question), L"确定关机？");
+            UnicodeSPrint (ConfirmTitle, sizeof (ConfirmTitle), L"关闭设备");
+            UnicodeSPrint (ConfirmQuestion, sizeof (ConfirmQuestion), L"确定立即断电关机？");
+            UnicodeSPrint (ConfirmDetail, sizeof (ConfirmDetail), L"关机后需长按电源键重新开机。");
+            DangerConfirm = TRUE;
           }
 
           PendingConfirm = TRUE;
           YesSelected    = FALSE;
-          Refresh (0xFFFFFFFF);
-          DrawConfirm (Question, YesSelected);
+          FullRedraw (0xFFFFFFFFU);
+          UiRenderConfirm (&mSurface, ConfirmTitle, ConfirmQuestion, ConfirmDetail, DangerConfirm, YesSelected);
+          ResetInputLatch ();
         } else {
           Status = ExecuteAction (PendingAction);
           if (EFI_ERROR (Status)) {
-            TimeoutMs = 0;
+            TimeoutMs   = 0U;
+            LastSeconds = 0xFFFFFFFFU;
           }
-          Refresh (0xFFFFFFFF);
+          RefreshHardwareStatus ();
+          FullRedraw (0xFFFFFFFFU);
         }
       }
     } else {
-      // 确认框
+      // 确认弹窗交互（精确命中按钮，点击弹窗外部直接取消）
+      BOOLEAN  ConfirmCommit = FALSE;
+      BOOLEAN  CancelDismiss = FALSE;
+
       if (RisingEdge (Now.VolumeUp, mLastEdges.VolumeUp) ||
           RisingEdge (Now.VolumeDown, mLastEdges.VolumeDown))
       {
         YesSelected = !YesSelected;
-        DrawConfirm (Question, YesSelected);
+        FullRedraw (0xFFFFFFFFU);
+        UiRenderConfirm (&mSurface, ConfirmTitle, ConfirmQuestion, ConfirmDetail, DangerConfirm, YesSelected);
       }
 
       if (TouchTap) {
-        UINT32 BoxW = 1400;
-        UINT32 BoxH = 520;
-        UINT32 X    = (mWidth - BoxW) / 2;
-        UINT32 Y    = (mHeight - BoxH) / 2;
-        if ((TapY >= Y + 350) && (TapY <= Y + 460)) {
-          if ((TapX >= X + 120) && (TapX <= X + 500)) {
-            YesSelected = TRUE;
-          } else if ((TapX >= X + 560) && (TapX <= X + 940)) {
-            YesSelected = FALSE;
-          }
-          DrawConfirm (Question, YesSelected);
-          TouchTap = TRUE;
-        } else {
-          TouchTap = FALSE;
+        TB710FU_UI_RECT  BoxR;
+        TB710FU_UI_RECT  BtnNo;
+        TB710FU_UI_RECT  BtnYes;
+
+        UiGetConfirmBoxRect (&mSurface, &BoxR);
+        UiGetConfirmButtonRect (&mSurface, FALSE, &BtnNo);
+        UiGetConfirmButtonRect (&mSurface, TRUE, &BtnYes);
+
+        if (UiRectContains (&BtnYes, TapX, TapY)) {
+          YesSelected   = TRUE;
+          ConfirmCommit = TRUE;
+        } else if (UiRectContains (&BtnNo, TapX, TapY)) {
+          YesSelected   = FALSE;
+          ConfirmCommit = TRUE;
+        } else if (!UiRectContains (&BoxR, TapX, TapY)) {
+          CancelDismiss = TRUE;
         }
       }
 
-      if (ConfirmPressed (&Now, TouchTap)) {
+      if (RisingEdge (Now.Power, mLastEdges.Power)) {
+        ConfirmCommit = TRUE;
+      }
+
+      if (CancelDismiss) {
+        PendingConfirm = FALSE;
+        FullRedraw (0xFFFFFFFFU);
+        ResetInputLatch ();
+      } else if (ConfirmCommit) {
         PendingConfirm = FALSE;
         if (YesSelected) {
+          FullRedraw (0xFFFFFFFFU);
           Status = ExecuteAction (PendingAction);
           if (EFI_ERROR (Status)) {
-            TimeoutMs = 0;
+            TimeoutMs   = 0U;
+            LastSeconds = 0xFFFFFFFFU;
           }
         }
-        Refresh ( 0xFFFFFFFF );
+        RefreshHardwareStatus ();
+        FullRedraw (0xFFFFFFFFU);
+        ResetInputLatch ();
       }
-
     }
 
     mLastEdges = Now;
+
+    // 串口非阻塞命令轮询
     {
       BOOLEAN  SerialActive = FALSE;
-      SerialPoll (&SerialActive);
-      if (SerialActive && (TimeoutMs != 0)) {
-        TimeoutMs = 0;
-        ElapsedMs = 0;
-        if (!PendingConfirm) {
-          DrawFooter (0xFFFFFFFF);
-        }
-      }
-    }
-    gBS->Stall (10000);   // 10 ms
-    ElapsedMs += 10;
-
-    if (!PendingConfirm && (TimeoutMs != 0) && (ElapsedMs >= TimeoutMs)) {
-      DEBUG ((DEBUG_INFO, "Tb710fuMenu: 超时无操作，执行默认项 %u\n", mDefaultIndex));
-      if (mDefaultAction == ACTION_BOOT) {
+      BOOLEAN  NeedRedraw   = FALSE;
+      SerialPoll (&SerialActive, &NeedRedraw);
+      if (mSerialRequestedBoot) {
+        CleanupGraphics ();
         return EFI_SUCCESS;
       }
+      if (SerialActive && (TimeoutMs != 0U)) {
+        TimeoutMs            = 0U;
+        ElapsedMs            = 0U;
+        LastSeconds          = 0xFFFFFFFFU;
+        mUiState.SecondsLeft = 0xFFFFFFFFU;
+        if (!PendingConfirm && !NeedRedraw) {
+          UiRedrawTopBar (&mSurface, &mUiState);
+        }
+      }
+      if (NeedRedraw && !PendingConfirm) {
+        RefreshHardwareStatus ();
+        FullRedraw (LastSeconds);
+      }
+    }
 
+    gBS->Stall (10000);   // 10 ms
+    ElapsedMs     += 10U;
+    BatteryTickMs += 10U;
+
+    // 自动倒计时到期执行默认动作
+    if (!PendingConfirm && (TimeoutMs != 0U) && (ElapsedMs >= TimeoutMs)) {
+      DEBUG ((DEBUG_INFO, "Tb710fuMenu: 超时无操作，执行默认动作 %u\n", mDefaultAction));
+      if (mDefaultAction == ACTION_BOOT) {
+        CleanupGraphics ();
+        return EFI_SUCCESS;
+      }
       Status = ExecuteAction (mDefaultAction);
       if (EFI_ERROR (Status)) {
-        // 默认动作失败时不要退回 BDS 启动系统，停在菜单并显示错误。
         DEBUG ((DEBUG_WARN, "Tb710fuMenu: 默认动作失败 (%r)，暂停自动执行\n", Status));
-        TimeoutMs = 0;
-        Refresh (0xFFFFFFFF);
+        TimeoutMs   = 0U;
+        LastSeconds = 0xFFFFFFFFU;
+        FullRedraw (0xFFFFFFFFU);
       } else if ((mDefaultAction != ACTION_ONESHOT) &&
                  (mDefaultAction != ACTION_RESET_SLOT) &&
                  (mDefaultAction != ACTION_CDC))
       {
-        return EFI_SUCCESS;   // 复位类动作正常不会返回；返回则放行 BDS
+        CleanupGraphics ();
+        return EFI_SUCCESS;
       } else {
-        // 信息/诊断类动作完成后留在菜单。
-        TimeoutMs = 0;
-        Refresh (0xFFFFFFFF);
+        TimeoutMs   = 0U;
+        LastSeconds = 0xFFFFFFFFU;
+        FullRedraw (0xFFFFFFFFU);
       }
     }
 
+    // 仅在倒计时秒数真正变化或每 5 秒刷新电量时局刷顶栏，零多余重绘
     if (!PendingConfirm) {
-      if ((ElapsedMs % 1000) < 10) {
-        DrawFooter (TimeoutLeft (ElapsedMs, TimeoutMs));
+      UINT32   CurSec   = TimeoutLeft (ElapsedMs, TimeoutMs);
+      BOOLEAN  TopDirty = FALSE;
+
+      if (CurSec != LastSeconds) {
+        LastSeconds          = CurSec;
+        mUiState.SecondsLeft = CurSec;
+        TopDirty             = TRUE;
+      }
+      if (BatteryTickMs >= 5000U) {
+        BatteryTickMs = 0U;
+        RefreshBatteryState ();
+        TopDirty = TRUE;
+      }
+      if (TopDirty) {
+        UiRedrawTopBar (&mSurface, &mUiState);
       }
     }
   }

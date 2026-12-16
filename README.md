@@ -11,11 +11,11 @@
 
 | 项目 | 状态 |
 |---|---|
-| 全平台编译（CLANGPDB / AARCH64 / DEBUG） | ✅ 已产出 `Artifacts/SILICIUM_UEFI.fd`（3,145,728 字节，`0xA7100000`，SHA-256 `d3909a09...`） |
-| 中文界面（自绘点阵字库 + 局部脏矩形防闪烁重绘） | ✅ **已实机验证**（3200x2000 GOP，单菜单启动与 UniXNU/macOS 无缝交接） |
-| 显示（复用 ABL 扫描输出发布 GOP，3200x2000 / 32bpp） | ✅ **已实机验证** |
+| 全平台编译（CLANGPDB / AARCH64 / DEBUG） | ✅ 已产出 `Artifacts/SILICIUM_UEFI.fd`（3,145,728 字节，`0xA7100000`，SHA-256 `01ad1f81...`） |
+| 现代多系统中文界面（4bpp 抗锯齿字库 + 离屏缓冲 + 2×3 圆角卡片网格与双页工具箱） | ✅ 已重构并完成宿主机 3200×2000 渲染验证（零闪烁局部重绘，支持触控与物理键） |
+| 显示（复用 ABL 扫描输出发布 GOP，3200x2000 / 32bpp） | ✅ **已实机验证**（已补完整 GCD 区间校验） |
 | 电池 / 电量（PMK8550 `SID 0 @ 0x9000` ADC5 Gen3 -> PM8550B `SID 7`） | ✅ **已实机验证**（`ch 0x94/0x8F` 实测 `4424 mV` / `100%`，与 `pmic-glink` 一致） |
-| 触控（NT36532 轮询，SPI4 `0x00A90000`） | ✅ **已实机验证**（`0x16` 就绪，单击选中 / 双击确认） |
+| 触控（NT36532 轮询，TLMM GPIO Bit-Bang SPI4 + 内置 FV 固件兜底） | ✅ **已内置 `novatek_nt36532_fw.bin`**（MD5 `bca72e403b2b4a521127dcc84fc9848f`，优先读卷上覆盖，缺失时自动从 UEFI FV 加载） |
 | 面板电源 / 背光（i2c6：AW37504 + SY7758 探测） | ✅ **已实机验证**（`backlight=1 id=0x63 bias=1 voutp=0x12 voutn=0x12`） |
 | 按键（SPMI 采样 + SimpleTextIn/InputEx） | ✅ **已实机验证**（音量键上下、电源键确认） |
 | UFS LUN 4 与 A/B 槽位识别（自写 UFSHCI + SMMU `SID 0x60` 直通 + `WLUN 0xD0` 唤醒） | ✅ **已实机验证**（实测 `slot active=1 count=2 ab_parts=14 boot_lun=2`，主/备 GPT CRC 校验与 UFS `bBootLunEn` 切换） |
@@ -29,10 +29,11 @@
 ## 目录
 
 ```
-Platform/Lenovo/tb710fuPkg/     包本体（DSC/FDF/DEC、驱动、菜单、字体）
+Platform/Lenovo/tb710fuPkg/     包本体（DSC/FDF/DEC、驱动、菜单、字体、触控固件）
   Drivers/                      Display / Touch / KeyInput / Battery / Ufs / Cdc / Slot
+  Firmware/                     内置 Novatek NT36532 触控固件（novatek_nt36532_fw.bin）
   Library/                      Pmic / BootSlot / Spi / MemoryMap / ConfigurationMap
-  Applications/Tb710fuMenu/     中文菜单（自绘 UI）
+  Applications/Tb710fuMenu/     现代 2x3 卡片中文菜单（自绘抗锯齿 UI）
 Android/ksu-module/             安卓侧 KernelSU/Magisk 模块：开机把活动槽指回本固件
 Artifacts/                      产出物（FD + SHA-256）
 Scripts/                        构建与字体生成
@@ -56,8 +57,7 @@ MU_ROOT=/path/to/Mu-Silicium LLVM_BIN=/path/to/llvm/bin ./Scripts/build.sh
 
 产物：`Build/tb710fuPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd`，脚本同时复制到 `Artifacts/` 并写 SHA-256。
 
-字库由 `Scripts/gen_chinese_font.py` 从 NotoSansCJK 生成，产物已提交（`Include/Tb710fuFont.h`，688 KB），
-正常构建不需要再跑。
+字库由 `Scripts/gen_chinese_font.py` 生成 4bpp（16 级灰度）抗锯齿点阵（支持 Linux Noto Sans CJK 与 Windows 微软雅黑），产物已提交（`Include/Tb710fuFont.h`），正常构建不需要再跑。
 
 ## 双系统怎么工作
 

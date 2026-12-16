@@ -18,6 +18,7 @@
 [Sources]
   Tb710fuMenu.c
   Tb710fuMenuConfig.c
+  Tb710fuMenuUi.c
 
 [Packages]
   MdePkg/MdePkg.dec
