@@ -35,6 +35,10 @@
 [Protocols]
   gTb710fuTouchProtocolGuid         ## PRODUCES
   gEfiSimpleFileSystemProtocolGuid  ## SOMETIMES_CONSUMES
+  gEfiFirmwareVolume2ProtocolGuid   ## SOMETIMES_CONSUMES
+
+[Guids]
+  gTb710fuTouchFirmwareFileGuid     ## CONSUMES
 
 [FixedPcd]
   gTb710fuPkgTokenSpaceGuid.PcdTlmmBase

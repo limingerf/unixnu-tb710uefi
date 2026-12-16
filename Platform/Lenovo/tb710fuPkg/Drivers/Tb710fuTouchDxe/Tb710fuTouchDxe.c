@@ -10,9 +10,10 @@
     - GPIO 162 = TS_IRQ（输入上拉）
 
   NT36532 为无 Flash 触控芯片，冷启时 SRAM 无固件；本驱动在首次探测时若发现
-  尚未加载固件，会自动从 SimpleFileSystem（例如 vendor_boot 的 UNIXNULZ 卷）
-  读取 \EFI\UniXNU\firmware\Touch\novatek_nt36532_fw.bin 并按官方无 Flash 协议
-  下发至芯片 SRAM，不在开源固件仓库中内置任何闭源二进制。
+  尚未加载固件，会优先从 SimpleFileSystem（例如 vendor_boot 的 UNIXNULZ 卷）
+  读取 \EFI\UniXNU\firmware\Touch\novatek_nt36532_fw.bin，若卷上未提供则自动
+  回退到 UEFI FV 内置的 novatek_nt36532_fw.bin（gTb710fuTouchFirmwareFileGuid）
+  并按官方无 Flash 协议下发至芯片 SRAM。
 
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
@@ -31,6 +32,7 @@
 #include <Library/UefiDriverEntryPoint.h>
 #include <Library/UefiLib.h>
 
+#include <Protocol/FirmwareVolume2.h>
 #include <Protocol/SimpleFileSystem.h>
 
 #include "Protocol/Tb710fuTouch.h"
@@ -82,7 +84,8 @@ STATIC TB710FU_TOUCH_PROTOCOL  mTouchProtocol;
 STATIC UINTN                   mTlmmBase;
 STATIC UINT32                  mEventBuf = NVT_EVENT_BUF_CASCADE;
 STATIC BOOLEAN                 mControllerReady;
-STATIC BOOLEAN                 mInitAttempted;
+STATIC UINTN                   mInitAttempts;
+STATIC UINTN                   mInitCooldown;
 STATIC CHAR16                  mTouchStatus[48] = L"待检测";
 
 //
@@ -677,6 +680,69 @@ LoadFirmwareFromVolumes (
 
 STATIC
 EFI_STATUS
+LoadFirmwareFromFv (
+  OUT UINT8  **OutBuf,
+  OUT UINTN  *OutSize
+  )
+{
+  EFI_STATUS                     Status;
+  EFI_HANDLE                     *Handles;
+  UINTN                          HandleCount;
+  UINTN                          Idx;
+  EFI_FIRMWARE_VOLUME2_PROTOCOL  *Fv;
+  VOID                           *Buf;
+  UINTN                          Size;
+  UINT32                         AuthStatus;
+
+  *OutBuf  = NULL;
+  *OutSize = 0;
+
+  Status = gBS->LocateHandleBuffer (
+                  ByProtocol,
+                  &gEfiFirmwareVolume2ProtocolGuid,
+                  NULL,
+                  &HandleCount,
+                  &Handles
+                  );
+  if (EFI_ERROR (Status) || (HandleCount == 0)) {
+    return EFI_NOT_FOUND;
+  }
+
+  for (Idx = 0; Idx < HandleCount; Idx++) {
+    Status = gBS->HandleProtocol (Handles[Idx], &gEfiFirmwareVolume2ProtocolGuid, (VOID **)&Fv);
+    if (EFI_ERROR (Status) || (Fv == NULL)) {
+      continue;
+    }
+
+    Buf        = NULL;
+    Size       = 0;
+    AuthStatus = 0;
+    Status     = Fv->ReadSection (
+                       Fv,
+                       &gTb710fuTouchFirmwareFileGuid,
+                       EFI_SECTION_RAW,
+                       0,
+                       &Buf,
+                       &Size,
+                       &AuthStatus
+                       );
+    if (!EFI_ERROR (Status) && (Buf != NULL)) {
+      if ((Size >= NVT_FW_MIN_BYTES) && (Size <= NVT_FW_MAX_BYTES)) {
+        FreePool (Handles);
+        *OutBuf  = (UINT8 *)Buf;
+        *OutSize = Size;
+        return EFI_SUCCESS;
+      }
+      FreePool (Buf);
+    }
+  }
+
+  FreePool (Handles);
+  return EFI_NOT_FOUND;
+}
+
+STATIC
+EFI_STATUS
 NvtDownloadFirmware (
   IN  CONST UINT8  *Image,
   IN  UINTN        Bytes,
@@ -919,8 +985,11 @@ ProbeAndBringUp (
 
   mEventBuf = (Id[0] == 0x0EU) ? NVT_EVENT_BUF_CASCADE : NVT_EVENT_BUF_SINGLE;
 
-  // 3. 从 vendor_boot / SimpleFileSystem 运行时加载 novatek_nt36532_fw.bin
+  // 3. 优先从 SimpleFileSystem 运行时加载，缺失时回退到 UEFI FV 内置固件
   Status = LoadFirmwareFromVolumes (&FwBuf, &FwSize);
+  if (EFI_ERROR (Status)) {
+    Status = LoadFirmwareFromFv (&FwBuf, &FwSize);
+  }
   if (EFI_ERROR (Status)) {
     UnicodeSPrint (mTouchStatus, sizeof (mTouchStatus), L"未找到固件");
     DEBUG ((DEBUG_WARN, "Tb710fuTouch: 未找到 novatek_nt36532_fw.bin (%r)\n", Status));
@@ -975,13 +1044,21 @@ Tb710fuTouchPoll (
   State->MaxX = mTouchProtocol.MaxX;
   State->MaxY = mTouchProtocol.MaxY;
 
-  if (!mInitAttempted) {
-    mInitAttempted   = TRUE;
-    mControllerReady = ProbeAndBringUp ();
-  }
-
   if (!mControllerReady) {
-    return EFI_NOT_READY;
+    if (mInitAttempts < 3U) {
+      if (mInitCooldown > 0U) {
+        mInitCooldown--;
+        return EFI_NOT_READY;
+      }
+      mInitAttempts++;
+      mControllerReady = ProbeAndBringUp ();
+      if (!mControllerReady) {
+        mInitCooldown = 50U;   // 约 500ms 后重试，最多 3 次
+        return EFI_NOT_READY;
+      }
+    } else {
+      return EFI_NOT_READY;
+    }
   }
 
   Status = NvtReadMem (mEventBuf, Report, sizeof (Report));
@@ -1061,7 +1138,8 @@ InitializeTb710fuTouch (
 
   mTlmmBase        = (UINTN)PcdGet32 (PcdTlmmBase);
   mControllerReady = FALSE;
-  mInitAttempted   = FALSE;
+  mInitAttempts    = 0;
+  mInitCooldown    = 0;
 
   mTouchProtocol.Poll           = Tb710fuTouchPoll;
   mTouchProtocol.MaxX           = PcdGet32 (PcdTouchMaxX);

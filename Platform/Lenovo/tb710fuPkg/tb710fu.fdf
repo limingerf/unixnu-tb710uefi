@@ -55,6 +55,12 @@ READ_LOCK_STATUS   = TRUE
   # IORT DT
   INF QcomPkg/Drivers/IortDtDxe/IortDtDxe.inf
 
+  # 内置 Novatek NT36532 触控固件（当 SimpleFileSystem 卷未携带时自动从 FV 加载）
+  FILE FREEFORM = 6F2A8B41-9C3D-4E17-A852-1D749E3CB053 {
+    SECTION RAW = tb710fuPkg/Firmware/novatek_nt36532_fw.bin
+    SECTION UI  = "novatek_nt36532_fw.bin"
+  }
+
   !include QcomPkg/Extra.fdf.inc
 
 [FV.FVMAIN_COMPACT]
