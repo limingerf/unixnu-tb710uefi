@@ -62,7 +62,14 @@
   # 启用自研 UFS 驱动（优先复用 ABL 现成链路，未建链时自建链以支持 A/B 切槽与 BCB）
   gTb710fuPkgTokenSpaceGuid.PcdUfsEnableSelfInit|1
 
+  # 静默启动：关闭 UEFI 启动阶段及 DarwinBoot 交接阶段的屏幕调试日志输出
+  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x00000000
+  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x00
+
 [LibraryClasses]
+  # 禁用帧缓冲串口输出（保留 BaseDebugLibSerialPort 以满足 Sec.c 构造函数显式引用）
+  SerialPortLib|MdePkg/Library/BaseSerialPortLibNull/BaseSerialPortLibNull.inf
+
   DeviceBootManagerLib|tb710fuPkg/Library/DeviceBootManagerLib/DeviceBootManagerLib.inf
   MemoryMapLib|tb710fuPkg/Library/MemoryMapLib/MemoryMapLib.inf
   ConfigurationMapLib|tb710fuPkg/Library/ConfigurationMapLib/ConfigurationMapLib.inf

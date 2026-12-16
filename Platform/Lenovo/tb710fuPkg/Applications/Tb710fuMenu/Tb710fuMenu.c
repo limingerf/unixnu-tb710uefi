@@ -272,6 +272,10 @@ CleanupGraphics (
   VOID
   )
 {
+  if ((mSurface.Fb != NULL) && (mSurface.Stride > 0) && (mSurface.Height > 0)) {
+    ZeroMem (mSurface.Fb, (UINTN)mSurface.Stride * (UINTN)mSurface.Height * sizeof (UINT32));
+    MemoryFence ();
+  }
   if (mSurface.ShadowFb != NULL) {
     FreePool (mSurface.ShadowFb);
     mSurface.ShadowFb = NULL;
