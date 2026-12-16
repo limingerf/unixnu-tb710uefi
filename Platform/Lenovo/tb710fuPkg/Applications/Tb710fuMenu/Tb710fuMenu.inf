@@ -30,10 +30,12 @@
   BaseLib
   BaseMemoryLib
   DebugLib
+  IoLib
   MemoryAllocationLib
   PcdLib
   PrintLib
   Tb710fuBootSlotLib
+  TimerLib
   UefiApplicationEntryPoint
   UefiBootServicesTableLib
   UefiLib

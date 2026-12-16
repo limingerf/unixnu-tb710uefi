@@ -1223,103 +1223,138 @@ InitializeTb710fuUfs (
   (VOID)UfsWakeActive ();
   MicroSecondDelay (10000);
 
-  // 仅探测 LUN 4（TB710FU boot_a/boot_b/vendor_boot_b/misc 所在 GPT），
-  // 并发布到专用协议 gTb710fuUfsLun4ProtocolGuid，避免 PartitionDxe/FatDxe 扫描全部安卓分区。
-  InstalledCount = 0;
-  for (Lun = 4; Lun <= 4; Lun++) {
-    TB710FU_UFS_LUN_DEV  *Dev = &mUfs->Luns[Lun];
-    UINTN                Try;
+  // 探测 LUN 4（boot_a/boot_b/vendor_boot_b 所在 A/B GPT）与 LUN 0（misc BCB 所在用户 GPT），
+  // 分别发布到专用协议 gTb710fuUfsLun4ProtocolGuid / gTb710fuUfsLun0ProtocolGuid，
+  // 避免 PartitionDxe/FatDxe 扫描全部安卓分区。
+  {
+    STATIC CONST UINT8  ProbeLuns[2] = { 4, 0 };
+    UINTN               ProbeIdx;
+    BOOLEAN             Lun4Ready = FALSE;
+    BOOLEAN             Lun0Ready = FALSE;
 
-    // 最多重试 6 次 TUR 以清除设备可能存在的 UNIT ATTENTION / 唤醒过渡态
-    for (Try = 0; Try < 6; Try++) {
-      Status = UfsTestUnitReady (Lun);
-      if (!EFI_ERROR (Status)) {
-        break;
-      }
-      if ((mUfs->LastSk == 0x02) && (mUfs->LastAsc == 0x04) && (mUfs->LastAscq == 0x02)) {
-        (VOID)UfsWakeActive ();
-      }
-      MicroSecondDelay (10000);
-    }
+    InstalledCount = 0;
+    for (ProbeIdx = 0; ProbeIdx < ARRAY_SIZE (ProbeLuns); ProbeIdx++) {
+      TB710FU_UFS_LUN_DEV  *Dev;
+      UINTN                Try;
 
-    // 即使 TUR 仍返回 CHECK CONDITION，也尝试 READ CAPACITY(10) 以获取精确 Sense 码或直接读容量
-    Status = UfsReadCapacity (Lun, &LastLba, &BlockSize);
-    if (EFI_ERROR (Status)) {
-      MicroSecondDelay (5000);
+      Lun = ProbeLuns[ProbeIdx];
+      Dev = &mUfs->Luns[Lun];
+
+      // 最多重试 6 次 TUR 以清除设备可能存在的 UNIT ATTENTION / 唤醒过渡态
+      for (Try = 0; Try < 6; Try++) {
+        Status = UfsTestUnitReady (Lun);
+        if (!EFI_ERROR (Status)) {
+          break;
+        }
+        if ((mUfs->LastSk == 0x02) && (mUfs->LastAsc == 0x04) && (mUfs->LastAscq == 0x02)) {
+          (VOID)UfsWakeActive ();
+        }
+        MicroSecondDelay (10000);
+      }
+
+      // 即使 TUR 仍返回 CHECK CONDITION，也尝试 READ CAPACITY(10) 以获取精确 Sense 码或直接读容量
       Status = UfsReadCapacity (Lun, &LastLba, &BlockSize);
-    }
-    if (EFI_ERROR (Status)) {
-      CHAR8   Diag[48];
-      UINT32  Fsr = 0;
-      if (mUfs->SmmuBank != 0xFFFFFFFFU) {
-        Fsr = MmioRead32 ((UINTN)UFS_APPS_SMMU_BASE + (mUfs->SmmuPages + mUfs->SmmuBank) * 4096U + 0x58U);
+      if (EFI_ERROR (Status)) {
+        MicroSecondDelay (5000);
+        Status = UfsReadCapacity (Lun, &LastLba, &BlockSize);
       }
-      if (mUfs->LastTimeout) {
-        AsciiSPrint (Diag, sizeof (Diag), "RC TMO IS=%x B=%u F=%x",
-                     mUfs->LastIs, mUfs->SmmuBank, Fsr);
+      if (EFI_ERROR (Status)) {
+        if (Lun == 4) {
+          CHAR8   Diag[48];
+          UINT32  Fsr = 0;
+          if (mUfs->SmmuBank != 0xFFFFFFFFU) {
+            Fsr = MmioRead32 ((UINTN)UFS_APPS_SMMU_BASE + (mUfs->SmmuPages + mUfs->SmmuBank) * 4096U + 0x58U);
+          }
+          if (mUfs->LastTimeout) {
+            AsciiSPrint (Diag, sizeof (Diag), "RC TMO IS=%x B=%u F=%x",
+                         mUfs->LastIs, mUfs->SmmuBank, Fsr);
+          } else {
+            AsciiSPrint (Diag, sizeof (Diag), "O=%x R=%x S=%x K=%x A=%02x/%02x",
+                         mUfs->LastOcs, mUfs->LastRsp, mUfs->LastSts,
+                         mUfs->LastSk, mUfs->LastAsc, mUfs->LastAscq);
+          }
+          UfsSetDiag (Diag);
+        }
+        DEBUG ((DEBUG_WARN, "Tb710fuUfs: LUN%u READ CAPACITY failed (%r)\n", Lun, Status));
+        continue;
+      }
+
+      Dev->Signature              = TB710FU_UFS_LUN_SIG;
+      Dev->Lun                    = Lun;
+      Dev->BlockSize              = BlockSize;
+      Dev->LastLba                = LastLba;
+
+      Dev->Media.MediaId          = 1 + Lun;
+      Dev->Media.RemovableMedia   = FALSE;
+      Dev->Media.MediaPresent     = TRUE;
+      Dev->Media.LogicalPartition = FALSE;
+      Dev->Media.ReadOnly         = !mUfs->AllowWrite;
+      Dev->Media.WriteCaching     = TRUE;
+      Dev->Media.BlockSize        = BlockSize;
+      Dev->Media.IoAlign          = 4;
+      Dev->Media.LastBlock        = LastLba;
+
+      Dev->BlockIo.Revision       = EFI_BLOCK_IO_PROTOCOL_REVISION;
+      Dev->BlockIo.Media          = &Dev->Media;
+      Dev->BlockIo.Reset          = UfsReset;
+      Dev->BlockIo.ReadBlocks     = UfsReadBlocks;
+      Dev->BlockIo.WriteBlocks    = UfsWriteBlocks;
+      Dev->BlockIo.FlushBlocks    = UfsFlushBlocks;
+
+      (VOID)DevicePath;
+      (VOID)Node;
+      if (Lun == 4) {
+        Status = gBS->InstallMultipleProtocolInterfaces (
+                        &Dev->Handle,
+                        &gTb710fuUfsLun4ProtocolGuid,
+                        &Dev->BlockIo,
+                        &gTb710fuUfsBootLunProtocolGuid,
+                        &mUfsBootLunProtocol,
+                        NULL
+                        );
+        if (!EFI_ERROR (Status)) {
+          Lun4Ready = TRUE;
+        }
       } else {
-        AsciiSPrint (Diag, sizeof (Diag), "O=%x R=%x S=%x K=%x A=%02x/%02x",
-                     mUfs->LastOcs, mUfs->LastRsp, mUfs->LastSts,
-                     mUfs->LastSk, mUfs->LastAsc, mUfs->LastAscq);
+        Status = gBS->InstallMultipleProtocolInterfaces (
+                        &Dev->Handle,
+                        &gTb710fuUfsLun0ProtocolGuid,
+                        &Dev->BlockIo,
+                        NULL
+                        );
+        if (!EFI_ERROR (Status)) {
+          Lun0Ready = TRUE;
+        }
       }
-      UfsSetDiag (Diag);
-      continue;
+      if (EFI_ERROR (Status)) {
+        continue;
+      }
+
+      InstalledCount++;
+      DEBUG ((DEBUG_WARN, "Tb710fuUfs: LUN%u ready blksz=%u last=0x%lx\n", Lun, BlockSize, LastLba));
     }
 
-    Dev->Signature              = TB710FU_UFS_LUN_SIG;
-    Dev->Lun                    = Lun;
-    Dev->BlockSize              = BlockSize;
-    Dev->LastLba                = LastLba;
-
-    Dev->Media.MediaId          = 1 + Lun;
-    Dev->Media.RemovableMedia   = FALSE;
-    Dev->Media.MediaPresent     = TRUE;
-    Dev->Media.LogicalPartition = FALSE;
-    Dev->Media.ReadOnly         = !mUfs->AllowWrite;
-    Dev->Media.WriteCaching     = TRUE;
-    Dev->Media.BlockSize        = BlockSize;
-    Dev->Media.IoAlign          = 4;
-    Dev->Media.LastBlock        = LastLba;
-
-    Dev->BlockIo.Revision       = EFI_BLOCK_IO_PROTOCOL_REVISION;
-    Dev->BlockIo.Media          = &Dev->Media;
-    Dev->BlockIo.Reset          = UfsReset;
-    Dev->BlockIo.ReadBlocks     = UfsReadBlocks;
-    Dev->BlockIo.WriteBlocks    = UfsWriteBlocks;
-    Dev->BlockIo.FlushBlocks    = UfsFlushBlocks;
-
-    (VOID)DevicePath;
-    (VOID)Node;
-    Status = gBS->InstallMultipleProtocolInterfaces (
-                    &Dev->Handle,
-                    &gTb710fuUfsLun4ProtocolGuid,
-                    &Dev->BlockIo,
-                    &gTb710fuUfsBootLunProtocolGuid,
-                    &mUfsBootLunProtocol,
-                    NULL
-                    );
-    if (EFI_ERROR (Status)) {
-      continue;
+    if (InstalledCount > 0) {
+      gBS->CreateEventEx (
+             EVT_NOTIFY_SIGNAL,
+             TPL_CALLBACK,
+             UfsExitBootServices,
+             NULL,
+             &gEfiEventExitBootServicesGuid,
+             &mUfs->EbsEvent
+             );
+      if (Lun4Ready && Lun0Ready) {
+        UfsSetDiag ("OK");
+      } else if (Lun4Ready) {
+        UfsSetDiag ("OK(L4)");
+      } else {
+        UfsSetDiag ("OK(L0)");
+      }
+    } else {
+      DEBUG ((DEBUG_WARN, "Tb710fuUfs: LUN4/LUN0 unavailable, restoring ABL UTRLBA\n"));
+      UfsExitBootServices (NULL, NULL);
+      mUfs->OrigValid = FALSE;
     }
-
-    gBS->CreateEventEx (
-           EVT_NOTIFY_SIGNAL,
-           TPL_CALLBACK,
-           UfsExitBootServices,
-           NULL,
-           &gEfiEventExitBootServicesGuid,
-           &mUfs->EbsEvent
-           );
-
-    InstalledCount++;
-    UfsSetDiag ("OK");
-    DEBUG ((DEBUG_WARN, "Tb710fuUfs: LUN4 ready blksz=%u last=0x%lx\n", BlockSize, LastLba));
-  }
-
-  if (InstalledCount == 0) {
-    DEBUG ((DEBUG_WARN, "Tb710fuUfs: LUN4 unavailable, restoring ABL UTRLBA\n"));
-    UfsExitBootServices (NULL, NULL);
-    mUfs->OrigValid = FALSE;
   }
 
   return EFI_SUCCESS;

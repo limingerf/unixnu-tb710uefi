@@ -19,9 +19,11 @@
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
+#include <Library/IoLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/PcdLib.h>
 #include <Library/PrintLib.h>
+#include <Library/TimerLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
 #include <Library/UefiLib.h>
@@ -137,6 +139,89 @@ MenuPsciColdReset (
 {
   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
   (VOID)MenuSmc4 (0x84000009ULL, 0, 0, 0, NULL);
+}
+
+//
+// SM8650 PMK8550 SDAM2 reboot-reason@48（SPMI v7, PPID 0x071, bits [7:1]）
+//   mode = 0x00: 正常启动（清除）
+//   mode = 0x01: Recovery
+//   mode = 0x02: Bootloader Fastboot
+// 与同板 XNU CdcXnu.c 实机验证路径完全一致。
+//
+#define MENU_SPMI_CORE_BASE    0x0C400000U
+#define MENU_SPMI_CONFIG_BASE  0x0C42D000U
+#define MENU_SPMI_OBS_BASE     0x0C440000U
+#define MENU_SPMI_CHAN_BASE    0x0C500000U
+#define MENU_SPMI_OBS_STRIDE   0x20U
+#define MENU_SPMI_CHAN_STRIDE  0x1000U
+#define MENU_SDAM2_PPID        0x071U
+#define MENU_SDAM2_REBOOT_OFF  0x48U
+
+STATIC
+BOOLEAN
+MenuSpmiWait (
+  IN UINTN  Base
+  )
+{
+  UINTN  Try;
+
+  for (Try = 0; Try < 1000U; Try++) {
+    UINT32  St = MmioRead32 (Base + 8U);
+    if ((St & 1U) != 0) {
+      return ((St & 0xEU) == 0);
+    }
+    MicroSecondDelay (10);
+  }
+  return FALSE;
+}
+
+STATIC
+BOOLEAN
+MenuSetPmk8550RebootMode (
+  IN UINT8  Mode
+  )
+{
+  UINTN  Count;
+  UINTN  Idx;
+  INTN   Apid;
+  UINTN  Obs;
+  UINTN  Ch;
+  UINT8  OldVal;
+  UINT8  Want;
+
+  Count = MmioRead32 (MENU_SPMI_CORE_BASE + 4U) & 0x7FFU;
+  if ((Count == 0) || (Count > 1024U)) {
+    return FALSE;
+  }
+
+  Apid = -1;
+  for (Idx = 0; Idx < Count; Idx++) {
+    UINT32  Map   = MmioRead32 (MENU_SPMI_CORE_BASE + 0x2000U + 4U * Idx);
+    UINT32  Owner = MmioRead32 (MENU_SPMI_CONFIG_BASE + 4U * Idx) & 7U;
+    if ((((Map >> 8) & 0xFFFU) == MENU_SDAM2_PPID) && (Owner == 0)) {
+      Apid = (INTN)Idx;
+      break;
+    }
+  }
+  if (Apid < 0) {
+    return FALSE;
+  }
+
+  Obs    = MENU_SPMI_OBS_BASE + MENU_SPMI_OBS_STRIDE * (UINTN)Apid;
+  Ch     = MENU_SPMI_CHAN_BASE + MENU_SPMI_CHAN_STRIDE * (UINTN)Apid;
+  OldVal = 0;
+
+  MmioWrite32 (Obs + 0U, (1U << 27) | ((UINT32)MENU_SDAM2_REBOOT_OFF << 4));
+  MemoryFence ();
+  if (MenuSpmiWait (Obs)) {
+    OldVal = (UINT8)MmioRead32 (Obs + 24U);
+  }
+
+  Want = (UINT8)((OldVal & 0x01U) | (UINT8)((Mode & 0x7FU) << 1));
+  MmioWrite32 (Ch + 16U, Want);
+  MmioWrite32 (Ch + 0U, ((UINT32)MENU_SDAM2_REBOOT_OFF << 4));
+  MemoryFence ();
+  return MenuSpmiWait (Ch);
 }
 
 //
@@ -662,9 +747,12 @@ BootToFastbootd (
   }
   Status = Tb710fuBootSlotWriteBcb ("boot-fastboot", NULL);
   if (EFI_ERROR (Status)) {
-    ShowToastAndWait (L"写入 misc BCB 失败，未切槽", UI_COLOR_DANGER, 2200);
+    CHAR16  Msg[80];
+    UnicodeSPrint (Msg, sizeof (Msg), L"写入 misc BCB 失败 (%r)，未切槽", Status);
+    ShowToastAndWait (Msg, UI_COLOR_DANGER, 2200);
     return Status;
   }
+  (VOID)MenuSetPmk8550RebootMode (0x00U);
   Status = SetSlotA ();
   if (EFI_ERROR (Status)) {
     ClearBcb ();
@@ -682,10 +770,14 @@ BootToBootloaderFastboot (
   )
 {
   EFI_STATUS  Status;
+  BOOLEAN     SdamOk;
 
   Status = Tb710fuBootSlotWriteBcb ("bootonce-bootloader", NULL);
-  if (EFI_ERROR (Status)) {
-    ShowToastAndWait (L"写入 misc BCB 失败", UI_COLOR_DANGER, 2200);
+  SdamOk = MenuSetPmk8550RebootMode (0x02U);
+  if (EFI_ERROR (Status) && !SdamOk) {
+    CHAR16  Msg[80];
+    UnicodeSPrint (Msg, sizeof (Msg), L"写入 misc BCB 失败 (%r)", Status);
+    ShowToastAndWait (Msg, UI_COLOR_DANGER, 2200);
     return Status;
   }
   ShowToastAndWait (L"重启进入引导器 Fastboot", UI_COLOR_OK, 1000);
@@ -706,7 +798,9 @@ BootToRecoveryA (
   }
   Status = Tb710fuBootSlotWriteBcb ("boot-recovery", "recovery\n");
   if (EFI_ERROR (Status)) {
-    ShowToastAndWait (L"写入 misc BCB 失败，未切槽", UI_COLOR_DANGER, 2200);
+    CHAR16  Msg[80];
+    UnicodeSPrint (Msg, sizeof (Msg), L"写入 misc BCB 失败 (%r)，未切槽", Status);
+    ShowToastAndWait (Msg, UI_COLOR_DANGER, 2200);
     return Status;
   }
   Status = SetSlotA ();
@@ -714,6 +808,7 @@ BootToRecoveryA (
     ClearBcb ();
     return Status;
   }
+  (VOID)MenuSetPmk8550RebootMode (0x01U);
   ShowToastAndWait (L"重启进入 Recovery（A 槽）", UI_COLOR_OK, 1000);
   MenuPsciColdReset ();
   return EFI_SUCCESS;
@@ -788,6 +883,7 @@ DoSlotSwitch (
   }
 
   (VOID)Tb710fuBootSlotWriteBcb ("", NULL);
+  (VOID)MenuSetPmk8550RebootMode (0x00U);
   (VOID)Tb710fuSlotQuery (&mSlotInfo, NULL, NULL, NULL);
   ShowToastAndWait (L"已切到安卓槽，正在重启", UI_COLOR_OK, 1200);
   MenuPsciColdReset ();
@@ -816,6 +912,7 @@ DoResetSlot (
   }
 
   (VOID)Tb710fuBootSlotWriteBcb ("", NULL);
+  (VOID)MenuSetPmk8550RebootMode (0x00U);
   RefreshHardwareStatus ();
   ShowToastAndWait (L"槽位已重设并清除 BCB", UI_COLOR_OK, 1500);
   return EFI_SUCCESS;
@@ -1381,6 +1478,9 @@ UefiMain (
   CHAR16               ConfirmDetail[128];
 
   gBS->LocateProtocol (&gEfiSerialIoProtocolGuid, NULL, (VOID **)&mSerial);
+  if (mSerial != NULL) {
+    SerialPrint ("\r\n== TB710FU UEFI Menu ready (type help) ==\r\n");
+  }
 
   Status = InitGraphics ();
   if (EFI_ERROR (Status)) {

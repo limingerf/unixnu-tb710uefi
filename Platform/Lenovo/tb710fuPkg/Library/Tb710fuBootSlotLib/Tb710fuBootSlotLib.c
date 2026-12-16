@@ -583,6 +583,7 @@ Tb710fuSlotDetectUefiSlot (
 /**
   写 Android bootloader_message（BCB）到 misc 分区。
   保留结构体其余字节，只清 command/status 并按参数填写。
+  TB710FU 上 misc 位于 UFS LUN 0，按 LUN 0 -> LUN 4 -> 通用 BlockIo 顺序查找。
 **/
 EFI_STATUS
 EFIAPI
@@ -594,6 +595,7 @@ Tb710fuBootSlotWriteBcb (
   EFI_STATUS                 Status;
   EFI_HANDLE                 *Handles;
   UINTN                      HandleCount;
+  UINTN                      ProtoIdx;
   UINTN                      Index;
   EFI_BLOCK_IO_PROTOCOL      *BlockIo;
   EFI_DISK_IO_PROTOCOL       *DiskIo;
@@ -605,81 +607,94 @@ Tb710fuBootSlotWriteBcb (
   UINT8                      *Buffer;
   CHAR8                      NameAscii[36];
   BOOLEAN                    Found;
-
-  EFI_GUID                   *ProtoGuid;
+  EFI_GUID                   *SearchGuids[3];
 
   if (Command == NULL) {
     return EFI_INVALID_PARAMETER;
   }
 
-  Status = LocateSlotDiskHandles (&HandleCount, &Handles, &ProtoGuid);
-  if (EFI_ERROR (Status)) {
-    return Status;
-  }
+  SearchGuids[0] = &gTb710fuUfsLun0ProtocolGuid;
+  SearchGuids[1] = &gTb710fuUfsLun4ProtocolGuid;
+  SearchGuids[2] = &gEfiBlockIoProtocolGuid;
 
-  Found  = FALSE;
+  Found    = FALSE;
   StartLba = 0;
-  for (Index = 0; Index < HandleCount && !Found; Index++) {
-    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], ProtoGuid, (VOID **)&BlockIo))) {
+  Status   = EFI_NOT_FOUND;
+
+  for (ProtoIdx = 0; ProtoIdx < ARRAY_SIZE (SearchGuids) && !Found; ProtoIdx++) {
+    Handles     = NULL;
+    HandleCount = 0;
+    if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, SearchGuids[ProtoIdx], NULL, &HandleCount, &Handles)) ||
+        (HandleCount == 0) || (Handles == NULL))
+    {
       continue;
     }
-    if (!IsUsableDisk (BlockIo)) {
-      continue;
-    }
-    DiskIo = NULL;
-    (VOID)gBS->HandleProtocol (Handles[Index], &gEfiDiskIoProtocolGuid, (VOID **)&DiskIo);
-    if (EFI_ERROR (ReadGptHeader (DiskIo, BlockIo, 1, &Header)) ||
-        EFI_ERROR (ReadEntries (DiskIo, BlockIo, &Header, &Entries, &EntriesSize))) {
-      continue;
-    }
-    if (!IsGptHeaderCrcValid (&Header) ||
-        !IsEntriesCrcValid (&Header, Entries, EntriesSize)) {
-      FreePool (Entries);
-      continue;
-    }
-    for (EntryIndex = 0; EntryIndex < Header.NumberOfPartitionEntries; EntryIndex++) {
-      if (IsZeroGuid (&Entries[EntryIndex].PartitionTypeGUID)) {
+
+    for (Index = 0; Index < HandleCount && !Found; Index++) {
+      if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], SearchGuids[ProtoIdx], (VOID **)&BlockIo))) {
         continue;
       }
-      PartitionNameToAscii (Entries[EntryIndex].PartitionName, NameAscii, sizeof (NameAscii));
-      if (AsciiStrCmp (NameAscii, "misc") == 0) {
-        if ((Entries[EntryIndex].EndingLBA < Entries[EntryIndex].StartingLBA) ||
-            (MultU64x32 (Entries[EntryIndex].EndingLBA - Entries[EntryIndex].StartingLBA + 1, BlockIo->Media->BlockSize) < 4096))
-        {
+      if (!IsUsableDisk (BlockIo)) {
+        continue;
+      }
+      DiskIo = NULL;
+      (VOID)gBS->HandleProtocol (Handles[Index], &gEfiDiskIoProtocolGuid, (VOID **)&DiskIo);
+      if (EFI_ERROR (ReadGptHeader (DiskIo, BlockIo, 1, &Header)) ||
+          EFI_ERROR (ReadEntries (DiskIo, BlockIo, &Header, &Entries, &EntriesSize)))
+      {
+        continue;
+      }
+      if (!IsGptHeaderCrcValid (&Header) ||
+          !IsEntriesCrcValid (&Header, Entries, EntriesSize))
+      {
+        FreePool (Entries);
+        continue;
+      }
+      for (EntryIndex = 0; EntryIndex < Header.NumberOfPartitionEntries; EntryIndex++) {
+        if (IsZeroGuid (&Entries[EntryIndex].PartitionTypeGUID)) {
           continue;
         }
-        StartLba = Entries[EntryIndex].StartingLBA;
-        Found    = TRUE;
-        break;
+        PartitionNameToAscii (Entries[EntryIndex].PartitionName, NameAscii, sizeof (NameAscii));
+        if (AsciiStrCmp (NameAscii, "misc") == 0) {
+          if ((Entries[EntryIndex].EndingLBA < Entries[EntryIndex].StartingLBA) ||
+              (MultU64x32 (Entries[EntryIndex].EndingLBA - Entries[EntryIndex].StartingLBA + 1, BlockIo->Media->BlockSize) < 4096))
+          {
+            continue;
+          }
+          StartLba = Entries[EntryIndex].StartingLBA;
+          Found    = TRUE;
+          break;
+        }
       }
-    }
-    FreePool (Entries);
-    if (!Found) {
-      continue;
+      FreePool (Entries);
+      if (!Found) {
+        continue;
+      }
+
+      Buffer = AllocateZeroPool (4096);
+      if (Buffer == NULL) {
+        FreePool (Handles);
+        return EFI_OUT_OF_RESOURCES;
+      }
+
+      Status = GptReadBytes (DiskIo, BlockIo, MultU64x32 (StartLba, BlockIo->Media->BlockSize), 4096, Buffer);
+      if (!EFI_ERROR (Status)) {
+        // command[32] @0, status[32] @32, recovery[768] @64
+        ZeroMem (Buffer, 64 + 768);
+        AsciiStrnCpyS ((CHAR8 *)Buffer, 32, Command, 31);
+        if (RecoveryArgs != NULL) {
+          AsciiStrnCpyS ((CHAR8 *)Buffer + 64, 768, RecoveryArgs, 767);
+        }
+        Status = GptWriteBytes (DiskIo, BlockIo, MultU64x32 (StartLba, BlockIo->Media->BlockSize), 4096, Buffer);
+        if (!EFI_ERROR (Status) && (BlockIo->FlushBlocks != NULL)) {
+          Status = BlockIo->FlushBlocks (BlockIo);
+        }
+      }
+      FreePool (Buffer);
     }
 
-    Buffer = AllocateZeroPool (4096);
-    if (Buffer == NULL) {
-      FreePool (Handles);
-      return EFI_OUT_OF_RESOURCES;
-    }
-
-    Status = GptReadBytes (DiskIo, BlockIo, MultU64x32 (StartLba, BlockIo->Media->BlockSize), 4096, Buffer);
-    if (!EFI_ERROR (Status)) {
-      // command[32] @0, status[32] @32, recovery[768] @64
-      ZeroMem (Buffer, 64 + 768);
-      AsciiStrnCpyS ((CHAR8 *)Buffer, 32, Command, 31);
-      if (RecoveryArgs != NULL) {
-        AsciiStrnCpyS ((CHAR8 *)Buffer + 64, 768, RecoveryArgs, 767);
-      }
-      Status = GptWriteBytes (DiskIo, BlockIo, MultU64x32 (StartLba, BlockIo->Media->BlockSize), 4096, Buffer);
-      if (!EFI_ERROR (Status) && (BlockIo->FlushBlocks != NULL)) {
-        Status = BlockIo->FlushBlocks (BlockIo);
-      }
-    }
-    FreePool (Buffer);
+    FreePool (Handles);
   }
-  FreePool (Handles);
 
   if (!Found) {
     return EFI_NOT_FOUND;

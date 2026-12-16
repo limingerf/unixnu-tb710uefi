@@ -404,7 +404,7 @@ CdcSerialWrite (
   if (mActive && mDwc3.running) {
     for (Poll = 0; Poll < 32; Poll++) {
       CdcPollSafe ();
-      if (!mDwc3.configured || (mTxHead == mTxTail)) {
+      if (!mDwc3.configured || !mDwc3.dtr || (mTxHead == mTxTail)) {
         break;
       }
       MicroSecondDelay (200);
@@ -896,9 +896,10 @@ CdcEnsureSmmuIdentity (
   UINTN    Groups;
   UINTN    Banks;
   UINTN    Pages;
+  UINTN    StopGroup;
+  UINTN    StartBank;
   UINTN    Idx;
   INTN     MatchSlot;
-  INTN     ChosenBank;
   BOOLEAN  BankUsed[128];
   UINTN    Bank;
   UINTN    Slot;
@@ -915,11 +916,15 @@ CdcEnsureSmmuIdentity (
   Groups = Id0 & 0xFFU;
   Banks  = Id1 & 0xFFU;
   Pages  = 1U << (((Id1 >> 28) & 7U) + 1U);
-  if (((Id0 & BIT27) == 0) || (Groups == 0) || (Groups > 128U) ||
-      (Banks == 0) || (Banks > 128U) || (Pages > 128U))
+  if (((Id0 & BIT27) == 0) || (Groups < 2U) || (Groups > 128U) ||
+      (Banks < 2U) || (Banks > 128U) || (Pages > 128U))
   {
     return FALSE;
   }
+
+  // 保留顶槽 (Groups-1) 与顶部 8 个 CB 给 UFS，确保 UEFI/XNU 中 CDC 与 UFS 互不冲突
+  StopGroup = (Groups > 2U) ? (Groups - 1U) : Groups;
+  StartBank = (Banks > 9U) ? (Banks - 9U) : (Banks - 2U);
 
   ZeroMem (BankUsed, sizeof (BankUsed));
   MatchSlot = -1;
@@ -928,7 +933,10 @@ CdcEnsureSmmuIdentity (
     if ((Smr & BIT31) == 0) {
       continue;
     }
-    if (((Smr & 0x7FFFU) == CDC_DWC3_STREAM_ID) && (((Smr >> 16) & 0x7FFFU) == 0)) {
+    if ((Idx < StopGroup) &&
+        ((Smr & 0x7FFFU) == CDC_DWC3_STREAM_ID) &&
+        (((Smr >> 16) & 0x7FFFU) == 0))
+    {
       MatchSlot = (INTN)Idx;
     }
     UINT32  S2cr = MmioRead32 (Smmu + 0xC00U + 4U * Idx);
@@ -942,68 +950,100 @@ CdcEnsureSmmuIdentity (
 
   if (MatchSlot >= 0) {
     UINT32  S2cr = MmioRead32 (Smmu + 0xC00U + 4U * (UINTN)MatchSlot);
-    if (((S2cr >> 16) & 3U) == 0) {
+    UINT32  Type = (S2cr >> 16) & 3U;
+    if (Type == 1U) {
+      return TRUE;
+    }
+    if (Type == 0U) {
       Bank  = S2cr & 0xFFU;
       CbOff = (Pages + Bank) * 4096U;
-      if ((Bank < Banks) && ((MmioRead32 (Smmu + CbOff) & BIT0) == 0)) {
+      if ((Bank < Banks) &&
+          ((MmioRead32 (Smmu + CbOff) & BIT0) == 0) &&
+          (((MmioRead32 (Smmu + 0x1000U + 4U * Bank) >> 16) & 3U) == 1U) &&
+          ((MmioRead32 (Smmu + 0x1800U + 4U * Bank) & 1U) == 1U))
+      {
         return TRUE;
       }
+      // 已被活动页表接管时绝不强拆
+      return FALSE;
     }
   }
 
-  ChosenBank = -1;
-  for (Idx = Banks; Idx > 0; Idx--) {
-    Bank = Idx - 1;
+  // SM8650 QHEE 拒绝 S2CR.TYPE=BYPASS(1)，使用与 CdcHardware.h 一致的禁用 VA64 Stage-1 CB 恒等通路
+  for (Idx = 0; Idx <= StartBank; Idx++) {
+    UINT32  SavedSctlr;
+    UINT32  SavedCbar;
+    UINT32  SavedCba2r;
+    UINTN   FirstSlot;
+    UINTN   LastSlot;
+
+    Bank = StartBank - Idx;
     if (BankUsed[Bank]) {
       continue;
     }
-    CbOff = (Pages + Bank) * 4096U;
-    if ((MmioRead32 (Smmu + CbOff) & BIT0) != 0) {
+    CbOff      = (Pages + Bank) * 4096U;
+    SavedSctlr = MmioRead32 (Smmu + CbOff);
+    if ((SavedSctlr & BIT0) != 0) {
       continue;
     }
+    SavedCbar  = MmioRead32 (Smmu + 0x1000U + 4U * Bank);
+    SavedCba2r = MmioRead32 (Smmu + 0x1800U + 4U * Bank);
+
     MmioWrite32 (Smmu + CbOff, 0);
     MemoryFence ();
     if (MmioRead32 (Smmu + CbOff) != 0) {
+      MmioWrite32 (Smmu + CbOff, SavedSctlr);
+      MemoryFence ();
       continue;
     }
     MmioWrite32 (Smmu + 0x1800U + 4U * Bank, 1U);
+    MemoryFence ();
     MmioWrite32 (Smmu + 0x1000U + 4U * Bank, 0x10000U);
     MemoryFence ();
-    if ((MmioRead32 (Smmu + 0x1800U + 4U * Bank) == 1U) &&
-        (MmioRead32 (Smmu + 0x1000U + 4U * Bank) == 0x10000U))
+    if ((MmioRead32 (Smmu + 0x1800U + 4U * Bank) != 1U) ||
+        (MmioRead32 (Smmu + 0x1000U + 4U * Bank) != 0x10000U) ||
+        (MmioRead32 (Smmu + CbOff) != 0))
     {
-      ChosenBank = (INTN)Bank;
-      break;
-    }
-  }
-
-  if (ChosenBank < 0) {
-    return FALSE;
-  }
-
-  if (MatchSlot >= 0) {
-    MmioWrite32 (Smmu + 0xC00U + 4U * (UINTN)MatchSlot, (UINT32)ChosenBank);
-    MemoryFence ();
-    MmioWrite32 (Smmu + 0x800U + 4U * (UINTN)MatchSlot, BIT31 | CDC_DWC3_STREAM_ID);
-    MemoryFence ();
-    return (MmioRead32 (Smmu + 0xC00U + 4U * (UINTN)MatchSlot) == (UINT32)ChosenBank) &&
-           (MmioRead32 (Smmu + 0x800U + 4U * (UINTN)MatchSlot) == (BIT31 | CDC_DWC3_STREAM_ID));
-  }
-
-  for (Idx = Groups; Idx > 0; Idx--) {
-    Slot = Idx - 1;
-    if ((MmioRead32 (Smmu + 0x800U + 4U * Slot) & BIT31) != 0) {
+      MmioWrite32 (Smmu + CbOff, 0);
+      MmioWrite32 (Smmu + 0x1800U + 4U * Bank, SavedCba2r);
+      MmioWrite32 (Smmu + 0x1000U + 4U * Bank, SavedCbar);
+      MmioWrite32 (Smmu + CbOff, SavedSctlr);
+      MemoryFence ();
       continue;
     }
-    MmioWrite32 (Smmu + 0xC00U + 4U * Slot, (UINT32)ChosenBank);
-    MemoryFence ();
-    MmioWrite32 (Smmu + 0x800U + 4U * Slot, BIT31 | CDC_DWC3_STREAM_ID);
-    MemoryFence ();
-    if ((MmioRead32 (Smmu + 0xC00U + 4U * Slot) == (UINT32)ChosenBank) &&
-        (MmioRead32 (Smmu + 0x800U + 4U * Slot) == (BIT31 | CDC_DWC3_STREAM_ID)))
-    {
-      return TRUE;
+
+    FirstSlot = (MatchSlot >= 0) ? (UINTN)MatchSlot : 0U;
+    LastSlot  = (MatchSlot >= 0) ? ((UINTN)MatchSlot + 1U) : StopGroup;
+    for (Slot = FirstSlot; Slot < LastSlot; Slot++) {
+      UINT32   SavedSmr  = MmioRead32 (Smmu + 0x800U + 4U * Slot);
+      UINT32   SavedS2cr = MmioRead32 (Smmu + 0xC00U + 4U * Slot);
+      BOOLEAN  Ok;
+
+      if (((SavedSmr & BIT31) != 0) && ((INTN)Slot != MatchSlot)) {
+        continue;
+      }
+      MmioWrite32 (Smmu + 0xC00U + 4U * Slot, (UINT32)Bank);
+      MemoryFence ();
+      Ok = (MmioRead32 (Smmu + 0xC00U + 4U * Slot) == (UINT32)Bank);
+      if (Ok) {
+        MmioWrite32 (Smmu + 0x800U + 4U * Slot, BIT31 | CDC_DWC3_STREAM_ID);
+        MemoryFence ();
+        Ok = (MmioRead32 (Smmu + 0x800U + 4U * Slot) == (BIT31 | CDC_DWC3_STREAM_ID));
+      }
+      if (Ok) {
+        return TRUE;
+      }
+      MmioWrite32 (Smmu + 0x800U + 4U * Slot, SavedSmr & ~BIT31);
+      MmioWrite32 (Smmu + 0xC00U + 4U * Slot, SavedS2cr);
+      MmioWrite32 (Smmu + 0x800U + 4U * Slot, SavedSmr);
+      MemoryFence ();
     }
+
+    MmioWrite32 (Smmu + CbOff, 0);
+    MmioWrite32 (Smmu + 0x1800U + 4U * Bank, SavedCba2r);
+    MmioWrite32 (Smmu + 0x1000U + 4U * Bank, SavedCbar);
+    MmioWrite32 (Smmu + CbOff, SavedSctlr);
+    MemoryFence ();
   }
 
   return FALSE;
@@ -1200,8 +1240,10 @@ InitializeTb710fuCdc (
 {
   EFI_STATUS              Status;
   UINT32                  Id;
+  UINT32                  Gctl;
   UINT32                  CoreTag;
   EFI_PHYSICAL_ADDRESS    DmaAddr;
+  EFI_PHYSICAL_ADDRESS    DmaAligned;
   struct tb710fu_dwc3_ops Ops;
 
   if (PcdGet8 (PcdUsbCdcEnable) == 0) {
@@ -1219,13 +1261,16 @@ InitializeTb710fuCdc (
   }
 
   Id      = MmioRead32 (mDwc3Base + DWC3_GSNPSID_OFFSET);
+  Gctl    = MmioRead32 (mDwc3Base + 0xC110U);
   CoreTag = Id & DWC3_GSNPSID_MASK;
   if (((CoreTag != DWC3_GSNPSID_USB3) &&
        (CoreTag != DWC3_GSNPSID_USB31) &&
        (CoreTag != DWC3_GSNPSID_USB32)) ||
-      (((MmioRead32 (mDwc3Base + 0xC110U) >> 12) & 3U) != 2U))
+      (((Gctl >> 12) & 3U) != 2U))
   {
-    CdcSetDiag ("core");
+    CHAR8  Diag[48];
+    AsciiSPrint (Diag, sizeof (Diag), "core:%x/%x", Id, Gctl);
+    CdcSetDiag (Diag);
     return EFI_SUCCESS;
   }
 
@@ -1247,18 +1292,22 @@ InitializeTb710fuCdc (
   MmioWrite32 (CDC_QSCRATCH_BASE + 0x10U, MmioRead32 (CDC_QSCRATCH_BASE + 0x10U) | BIT20 | BIT28);
   MemoryFence ();
 
+  // CdcDwc3.c 要求 DMA 缓冲与物理地址严格按 TB710FU_DWC3_DMA_SIZE (16 KiB) 对齐；
+  // AllocatePages 仅保证 4 KiB 对齐，因此申请 2 倍空间后向上取整到 16 KiB 边界。
   DmaAddr = 0xFFFFFFFFULL;
   Status  = gBS->AllocatePages (
                    AllocateMaxAddress,
                    EfiBootServicesData,
-                   EFI_SIZE_TO_PAGES (TB710FU_DWC3_DMA_SIZE),
+                   EFI_SIZE_TO_PAGES (TB710FU_DWC3_DMA_SIZE * 2U),
                    &DmaAddr
                    );
   if (EFI_ERROR (Status)) {
+    CdcSetDiag ("dma");
     return EFI_SUCCESS;
   }
 
-  mDmaBuf = (UINT8 *)(UINTN)DmaAddr;
+  DmaAligned = ALIGN_VALUE (DmaAddr, (UINT64)TB710FU_DWC3_DMA_SIZE);
+  mDmaBuf    = (UINT8 *)(UINTN)DmaAligned;
   ZeroMem (mDmaBuf, TB710FU_DWC3_DMA_SIZE);
   WriteBackInvalidateDataCacheRange (mDmaBuf, TB710FU_DWC3_DMA_SIZE);
 
@@ -1278,7 +1327,7 @@ InitializeTb710fuCdc (
         &mDwc3,
         &Ops,
         mDmaBuf,
-        (UINT64)DmaAddr,
+        (UINT64)DmaAligned,
         PcdGet16 (PcdUsbCdcVendorId),
         PcdGet16 (PcdUsbCdcProductId),
         "TB710FUUEFI001"
@@ -1286,6 +1335,17 @@ InitializeTb710fuCdc (
   {
     CdcSetDiag ((mDwc3.failure != NULL) ? mDwc3.failure : "dwc3");
     return EFI_SUCCESS;
+  }
+
+  // 与 CdcXnu.c 一致：若启动后事件环基址回读不匹配，在运行态补写一次
+  if ((MmioRead32 (mDwc3Base + 0xC400U) != (UINT32)DmaAligned) ||
+      (MmioRead32 (mDwc3Base + 0xC404U) != (UINT32)RShiftU64 ((UINT64)DmaAligned, 32)))
+  {
+    MmioWrite32 (mDwc3Base + 0xC400U, (UINT32)DmaAligned);
+    MmioWrite32 (mDwc3Base + 0xC404U, (UINT32)RShiftU64 ((UINT64)DmaAligned, 32));
+    MmioWrite32 (mDwc3Base + 0xC408U, TB710FU_DWC3_EVENT_BYTES | BIT31);
+    MmioWrite32 (mDwc3Base + 0xC40CU, 0);
+    MemoryFence ();
   }
 
   CdcSetDiag ("OK");
