@@ -446,8 +446,12 @@ InspectDisk (
     Info->ActiveSlot = TB710FU_SLOT_B;
   } else if (ActiveA > ActiveB) {
     Info->ActiveSlot = TB710FU_SLOT_A;
+  } else if (CountA == 0) {
+    Info->ActiveSlot = TB710FU_SLOT_B;
+  } else if (CountB == 0) {
+    Info->ActiveSlot = TB710FU_SLOT_A;
   } else {
-    Info->ActiveSlot = (CountA == 0) ? TB710FU_SLOT_B : TB710FU_SLOT_UNKNOWN;
+    Info->ActiveSlot = TB710FU_SLOT_UNKNOWN;
   }
 
   return EFI_SUCCESS;

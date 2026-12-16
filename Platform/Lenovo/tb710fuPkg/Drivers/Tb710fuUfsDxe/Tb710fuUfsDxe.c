@@ -731,7 +731,7 @@ UfsReadBlocks (
   if ((BufferSize % Dev->BlockSize) != 0) {
     return EFI_BAD_BUFFER_SIZE;
   }
-  if ((Lba + (BufferSize / Dev->BlockSize)) > (Dev->LastLba + 1)) {
+  if ((Lba > Dev->LastLba) || ((BufferSize / Dev->BlockSize) > (Dev->LastLba - Lba + 1))) {
     return EFI_INVALID_PARAMETER;
   }
   if (BufferSize == 0) {
@@ -769,7 +769,7 @@ UfsWriteBlocks (
   if ((BufferSize % Dev->BlockSize) != 0) {
     return EFI_BAD_BUFFER_SIZE;
   }
-  if ((Lba + (BufferSize / Dev->BlockSize)) > (Dev->LastLba + 1)) {
+  if ((Lba > Dev->LastLba) || ((BufferSize / Dev->BlockSize) > (Dev->LastLba - Lba + 1))) {
     return EFI_INVALID_PARAMETER;
   }
   if (BufferSize == 0) {
@@ -843,14 +843,17 @@ UfsReset (
   UINT32  Is;
   UINTN   Index;
 
-  // 清中断状态与所有门铃
+  if ((mUfs == NULL) || (This == NULL)) {
+    return EFI_NOT_READY;
+  }
+
+  // 清中断状态与所有未完成门铃（UFSHCI UTRLCLR 为低有效；UTRLDBR 为写 1 触发，不可写 1 清除）
   Is = UfsRead (UFS_HC_IS_OFFSET);
   UfsWrite (UFS_HC_IS_OFFSET, Is);
 
   for (Index = 0; Index < mUfs->Nutrs; Index++) {
     if ((UfsRead (UFS_HC_UTRLDBR_OFFSET) & (BIT0 << Index)) != 0) {
-      UfsWrite (UFS_HC_UTRLCLR_OFFSET, (UINT32)(BIT0 << Index));
-      UfsWrite (UFS_HC_UTRLDBR_OFFSET, (UINT32)(BIT0 << Index));
+      UfsWrite (UFS_HC_UTRLCLR_OFFSET, ~(UINT32)(BIT0 << Index));
     }
   }
 
@@ -1314,7 +1317,9 @@ InitializeTb710fuUfs (
   }
 
   if (InstalledCount == 0) {
-    DEBUG ((DEBUG_WARN, "Tb710fuUfs: LUN4 unavailable\n"));
+    DEBUG ((DEBUG_WARN, "Tb710fuUfs: LUN4 unavailable, restoring ABL UTRLBA\n"));
+    UfsExitBootServices (NULL, NULL);
+    mUfs->OrigValid = FALSE;
   }
 
   return EFI_SUCCESS;

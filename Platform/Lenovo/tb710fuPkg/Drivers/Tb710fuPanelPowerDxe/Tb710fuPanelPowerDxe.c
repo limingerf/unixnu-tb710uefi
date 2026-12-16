@@ -59,6 +59,10 @@ PanelSetBrightness (
   UINT8       Value;
   EFI_STATUS  Status;
 
+  if (!mI2cOk) {
+    return EFI_NOT_READY;
+  }
+
   if (Brightness > 4080U) {
     Brightness = 4080U;
   }
@@ -123,7 +127,7 @@ PanelGetDiag (
   Len = AsciiSPrint (
           Text, Capacity,
           "== TB710FU PANEL DIAG ==\r\nTLMM base=0x%08x\r\nGPIO56 CFG=0x%08x func=%u\r\nGPIO57 CFG=0x%08x func=%u\r\n",
-          PcdGet32 (PcdTlmmBase), Orig56, Orig56 & 0xFU, Orig57, Orig57 & 0xFU
+          PcdGet32 (PcdTlmmBase), Orig56, (Orig56 >> 2) & 0xFU, Orig57, (Orig57 >> 2) & 0xFU
           );
   if (Len >= Capacity) {
     return EFI_BUFFER_TOO_SMALL;
@@ -148,9 +152,9 @@ PanelGetDiag (
   }
 
   for (Mux = 0; Mux < 16; Mux++) {
-    NewCfg = (Orig56 & ~0xFU) | Mux;
+    NewCfg = (Orig56 & ~(0xFU << 2)) | (Mux << 2);
     MmioWrite32 (Cfg56, NewCfg);
-    MmioWrite32 (Cfg57, NewCfg);
+    MmioWrite32 (Cfg57, (Orig57 & ~(0xFU << 2)) | (Mux << 2));
     Status = Tb710fuI2cReadRegister (
                PcdGet32 (PcdI2c6Base),
                PcdGet8 (PcdPanelBacklightI2cAddr),

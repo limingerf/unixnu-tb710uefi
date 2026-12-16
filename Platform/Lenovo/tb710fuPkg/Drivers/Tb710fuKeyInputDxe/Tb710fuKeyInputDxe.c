@@ -560,6 +560,18 @@ InitializeTb710fuKeys (
   }
 
   DevicePath = BuildDevicePath ();
+  if (DevicePath == NULL) {
+    if (mPollTimer != NULL) {
+      gBS->SetTimer (mPollTimer, TimerCancel, 0);
+      gBS->CloseEvent (mPollTimer);
+      mPollTimer = NULL;
+    }
+    if (mWaitEvent != NULL) {
+      gBS->CloseEvent (mWaitEvent);
+      mWaitEvent = NULL;
+    }
+    return EFI_OUT_OF_RESOURCES;
+  }
 
   Status = gBS->InstallMultipleProtocolInterfaces (
                   &ImageHandle,
@@ -575,6 +587,16 @@ InitializeTb710fuKeys (
                   );
   if (EFI_ERROR (Status)) {
     DEBUG ((DEBUG_ERROR, "Tb710fuKey: 安装协议失败 (%r)\n", Status));
+    FreePool (DevicePath);
+    if (mPollTimer != NULL) {
+      gBS->SetTimer (mPollTimer, TimerCancel, 0);
+      gBS->CloseEvent (mPollTimer);
+      mPollTimer = NULL;
+    }
+    if (mWaitEvent != NULL) {
+      gBS->CloseEvent (mWaitEvent);
+      mWaitEvent = NULL;
+    }
     return Status;
   }
 

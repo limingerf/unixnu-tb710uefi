@@ -313,6 +313,12 @@ ReadChargeState (
     return Status;
   }
 
+  if ((RtStatus == 0xFFU) && (ChargerStatus == 0xFFU)) {
+    *AdapterPresent = FALSE;
+    *State          = Tb710fuChargeUnknown;
+    return EFI_DEVICE_ERROR;
+  }
+
   *AdapterPresent = ((RtStatus & 0x01) != 0);
 
   if (!*AdapterPresent) {
@@ -457,8 +463,8 @@ BatteryGetDiag (
   }
 
   {
-    UINT8        Hs;
-    UINT8        St;
+    UINT8        Hs = 0;
+    UINT8        St = 0;
     UINT16       Code;
     UINT32       Mv;
     UINTN        ChIndex;

@@ -279,9 +279,13 @@ CdcSerialReset (
   IN EFI_SERIAL_IO_PROTOCOL  *This
   )
 {
+  EFI_TPL  OldTpl;
+
   (VOID)This;
+  OldTpl  = gBS->RaiseTPL (TPL_CALLBACK);
   mRxHead = 0;
   mRxTail = 0;
+  gBS->RestoreTPL (OldTpl);
   return EFI_SUCCESS;
 }
 
@@ -378,6 +382,8 @@ CdcSerialWrite (
   UINTN        Index;
   UINTN        Poll;
 
+  EFI_TPL      OldTpl;
+
   (VOID)This;
   if ((BufferSize == NULL) || (Buffer == NULL)) {
     return EFI_INVALID_PARAMETER;
@@ -385,6 +391,7 @@ CdcSerialWrite (
 
   Len   = *BufferSize;
   Bytes = (CONST UINT8 *)Buffer;
+  OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
   for (Index = 0; Index < Len; Index++) {
     mTxRing[mTxHead % CDC_TX_RING_SIZE] = Bytes[Index];
     mTxHead++;
@@ -392,6 +399,7 @@ CdcSerialWrite (
       mTxTail = mTxHead - CDC_TX_RING_SIZE;
     }
   }
+  gBS->RestoreTPL (OldTpl);
 
   if (mActive && mDwc3.running) {
     for (Poll = 0; Poll < 32; Poll++) {
@@ -415,9 +423,10 @@ CdcSerialRead (
   OUT    VOID                    *Buffer
   )
 {
-  UINT8  *Out;
-  UINTN  Want;
-  UINTN  Got;
+  UINT8    *Out;
+  UINTN    Want;
+  UINTN    Got;
+  EFI_TPL  OldTpl;
 
   (VOID)This;
   if ((BufferSize == NULL) || (Buffer == NULL)) {
@@ -430,10 +439,12 @@ CdcSerialRead (
   Want = *BufferSize;
   Got  = 0;
 
+  OldTpl = gBS->RaiseTPL (TPL_CALLBACK);
   while ((Got < Want) && (mRxTail != mRxHead)) {
     Out[Got++] = mRxRing[mRxTail];
     mRxTail    = (mRxTail + 1) % CDC_RX_RING_SIZE;
   }
+  gBS->RestoreTPL (OldTpl);
 
   *BufferSize = Got;
   return (Got > 0) ? EFI_SUCCESS : EFI_TIMEOUT;

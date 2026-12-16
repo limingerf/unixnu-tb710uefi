@@ -68,12 +68,11 @@ PART=/dev/block/by-name/boot$UEFI
 [ -e "$PART" ] || { echo "! 找不到 $PART"; exit 1; }
 SIG=0
 dd if="$PART" bs=1 skip=40 count=4 2>/dev/null | grep -q '_FVH' && SIG=1
-head -c 2 "$PART" 2>/dev/null | grep -q 'MZ' && SIG=1
 dd if="$PART" bs=1048576 count=8 2>/dev/null | grep -aq "$MARKER" && SIG=1
 if [ "$SIG" = 0 ] && head -c 8 "$PART" 2>/dev/null | grep -q 'ANDROID!'; then
   dd if="$PART" bs=4096 skip=1 count=1024 2>/dev/null | gzip -dc 2>/dev/null | grep -aq '_FVH' && SIG=1
 fi
-[ "$SIG" = 1 ] || { echo "! $PART 既不是 FV/PE 也不是含 UEFI 的 boot.img，判定不是本项目的 UniXNU 固件"; exit 1; }
+[ "$SIG" = 1 ] || { echo "! $PART 既不是 FV 也不是含 UEFI 的 boot.img，判定不是本项目的 UniXNU 固件"; exit 1; }
 
 echo "- 当前槽位 $CUR，UEFI 槽 $UEFI"
 if set_active_slot "$TARGET"; then

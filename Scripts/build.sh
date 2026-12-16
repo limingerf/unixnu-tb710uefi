@@ -37,7 +37,7 @@ fi
 
 export WORKSPACE="$MU_ROOT"
 export EDK_TOOLS_PATH="$MU_ROOT/Mu_Basecore/BaseTools"
-export PACKAGES_PATH="$MU_ROOT/Platforms/Lenovo:$MU_ROOT/Common/Mu:$MU_ROOT/Common/Mu_OEM_Sample:$MU_ROOT/Mu_Basecore:$MU_ROOT/Silicon/Qualcomm:$MU_ROOT/Silicon/Silicium"
+export PACKAGES_PATH="$MU_ROOT:$MU_ROOT/Platforms/Lenovo:$MU_ROOT/Common/Mu:$MU_ROOT/Common/Mu_OEM_Sample:$MU_ROOT/Mu_Basecore:$MU_ROOT/Silicon/Qualcomm:$MU_ROOT/Silicon/Silicium"
 export CONF_PATH="$MU_ROOT/Conf"
 export PYTHONPATH="$MU_ROOT/Mu_Basecore/BaseTools/Source/Python"
 export PATH="$LLVM_BIN:$MU_ROOT/Mu_Basecore/BaseTools/Bin/Mu-Basetools_extdep/Linux-x86:$MU_ROOT/Mu_Basecore/BaseTools/Source/C/bin:$MU_ROOT/Mu_Basecore/BaseTools/BinWrappers/PosixLike:$PATH"
@@ -46,7 +46,7 @@ cd "$MU_ROOT"
 python3 Mu_Basecore/BaseTools/Source/Python/build/build.py \
   -p tb710fuPkg/tb710fu.dsc \
   -a AARCH64 -t CLANGPDB -b "$BUILD_TYPE" \
-  -D TB710FU_BINARIES=TRUE \
+  -D TB710FU_ENABLE_UFS=0 \
   -D FD_BASE=0xA7100000 -D FD_SIZE=0x300000 -D FD_BLOCKS=0x300 \
   -D ENABLE_SECUREBOOT=0 -D DEVICE_MODEL=0 -D MEMORY_PROTECTION=TRUE -D SHIP_MODE=FALSE \
   -D BUILDID_STRING=tb710fu-unixnu \

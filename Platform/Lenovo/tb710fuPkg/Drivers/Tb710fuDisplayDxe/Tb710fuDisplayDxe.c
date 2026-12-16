@@ -154,6 +154,12 @@ LooksMapped (
     return FALSE;
   }
 
+  if ((Base < Descriptor.BaseAddress) ||
+      ((Base - Descriptor.BaseAddress) + (UINT64)Size > Descriptor.Length))
+  {
+    return FALSE;
+  }
+
   return TRUE;
 }
 
@@ -233,7 +239,8 @@ InitializeTb710fuDisplay (
   }
 
   if (!LooksMapped (BaseAddress, FrameBufferSize)) {
-    DEBUG ((DEBUG_WARN, "Tb710fuDisplay: 显示保留区读出全 0/全 1，按未点亮处理\n"));
+    DEBUG ((DEBUG_WARN, "Tb710fuDisplay: 显示保留区 0x%lx (size 0x%lx) 未在 GCD 中完整映射，跳过 GOP\n",
+            (UINT64)BaseAddress, (UINT64)FrameBufferSize));
     return EFI_NOT_FOUND;
   }
 
@@ -253,6 +260,8 @@ InitializeTb710fuDisplay (
                   (VOID **)&mGop.Mode->Info
                   );
   if (EFI_ERROR (Status)) {
+    FreePool (mGop.Mode);
+    mGop.Mode = NULL;
     return Status;
   }
   ZeroMem (mGop.Mode->Info, sizeof (EFI_GRAPHICS_OUTPUT_MODE_INFORMATION));
@@ -280,6 +289,9 @@ InitializeTb710fuDisplay (
 
     Status = gBS->AllocatePool (EfiBootServicesData, ConfigureSize, (VOID **)&mFrameBufferConfig);
     if (EFI_ERROR (Status)) {
+      FreePool (mGop.Mode->Info);
+      FreePool (mGop.Mode);
+      mGop.Mode = NULL;
       return Status;
     }
 
@@ -291,6 +303,11 @@ InitializeTb710fuDisplay (
                );
     if (EFI_ERROR (Status)) {
       DEBUG ((DEBUG_ERROR, "Tb710fuDisplay: 配置 BLT 失败 (%r)\n", Status));
+      FreePool (mFrameBufferConfig);
+      mFrameBufferConfig = NULL;
+      FreePool (mGop.Mode->Info);
+      FreePool (mGop.Mode);
+      mGop.Mode = NULL;
       return Status;
     }
   }
