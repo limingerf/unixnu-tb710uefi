@@ -46,16 +46,17 @@ Scripts/                        构建与字体生成
 MU_ROOT=/path/to/Mu-Silicium LLVM_BIN=/path/to/llvm/bin ./Scripts/build.sh
 ```
 
-脚本会自动把本仓库的包软链到 `Mu-Silicium/Platforms/Lenovo/tb710fuPkg`，
-构建参数为：
+脚本将本仓库的包链接到 `Mu-Silicium/Platforms/Lenovo/tb710fuPkg`。如果已有其他平台包占用该路径，脚本会停止。默认构建参数如下。
 
 ```
 -p tb710fuPkg/tb710fu.dsc -a AARCH64 -t CLANGPDB -b DEBUG
--D TB710FU_BINARIES=TRUE -D FD_BASE=0xA7100000 -D FD_SIZE=0x300000 -D FD_BLOCKS=0x300
+-D TB710FU_RAM_GIB=8 -D TB710FU_ENABLE_UFS=0 -D FD_BASE=0xA7100000 -D FD_SIZE=0x300000 -D FD_BLOCKS=0x300
 -D ENABLE_SECUREBOOT=0 -D DEVICE_MODEL=0 -D MEMORY_PROTECTION=TRUE -D SHIP_MODE=FALSE
 ```
 
-产物：`Build/tb710fuPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd`，脚本同时复制到 `Artifacts/` 并写 SHA-256。
+默认选择 8 GiB。针对 TB710FU 12 GiB 机型，在已配置的 Mu-Silicium 环境使用 `TB710FU_RAM_GIB=12 ./Scripts/build.sh`。12 GiB 配置依据实机 Android 内存布局与保留区调整：`RAM_Mid0` 缩短至 761 MiB（`0x2F900000`，-2 MiB），`RAM_Mid1` 缩短至 127 MiB（`0x07F00000`，-32 MiB），`RAM_High` 从 5120 MiB 扩展至 8950 MiB（`0x22F600000`，+3830 MiB，结束地址由 `0xA00000000` 扩展至 2 MiB 对齐的 `0xAEF600000`），其余 45 项区域保持不变。XNU 实际可用内存还取决于引导器交接的内存表。该 12 GiB 固件已在 TB710FU 12 GB 样机（P15–P24 阶段）实机启动运行；不同设备的内存保留区以及 SM8650Q-AB 单机屏蔽的 CPU 核心存在差异，新设备仍需先核对本机内存表与在线核心（MPIDR）后再启动。
+
+脚本检查 `Build/tb710fuPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd` 实际内存表与所选配置一致后，才复制 FD 并写 SHA-256。8 GiB 产物保存在 `Artifacts/`，12 GiB 保存在 `Artifacts/12gb/`。同一 Mu 工作区应串行构建两档。
 
 字库由 `Scripts/gen_chinese_font.py` 生成 4bpp（16 级灰度）抗锯齿点阵（支持 Linux Noto Sans CJK 与 Windows 微软雅黑），产物已提交（`Include/Tb710fuFont.h`），正常构建不需要再跑。
 

@@ -22,6 +22,9 @@
   FLASH_DEFINITION               = tb710fuPkg/tb710fu.fdf
   USE_CUSTOM_DISPLAY_DRIVER      = 0
   TB710FU_ENABLE_UFS             = 0
+!ifndef $(TB710FU_RAM_GIB)
+  DEFINE TB710FU_RAM_GIB         = 8
+!endif
   TB710FU_ENABLE_PERIPH_PROBE    = 1
   SOC_TYPE                       = 3
   DEVICE_MODEL                   = 0
@@ -120,4 +123,4 @@
 
 [BuildOptions]
   tb710fuPkg/*_*_*_CC_FLAGS = -Wno-pointer-sign
-  *_CLANGPDB_*_CC_FLAGS     = -Wno-unused-but-set-variable
+  *_CLANGPDB_*_CC_FLAGS     = -Wno-unused-but-set-variable -DTB710FU_RAM_GIB=$(TB710FU_RAM_GIB)

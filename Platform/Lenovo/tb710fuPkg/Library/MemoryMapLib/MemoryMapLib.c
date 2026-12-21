@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 // Reviewed TB710FU board table from bmk-keyeast/UniXNU-tb710fu@23235249d71604f8a6f743680ef8fd1003fe7189.
-// All 40 source ranges are preserved. New hardware qualification is still required.
+// Keep the 8 GiB layout as default. The 12 GiB profile needs hardware qualification.
 #include <Library/MemoryMapLib.h>
 
 STATIC
@@ -44,10 +44,15 @@ gMemoryDescriptor[] = {
   {"TZApps_Reserved",     0xD8800000, 0x093B0000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
   // 0xE1BB0000..0xF37FFFFF (284 MiB) is free System RAM below trust_ui_vm_region@f3800000.
   {"RAM_Low3",            0xE1BB0000, 0x11C50000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
-  // Bank 1 (6 GiB total: 763 MiB + 159 MiB + 5120 MiB = 5.90 GiB free, holes at 0x8AFB00000 and 0x8B9F00000).
+#if TB710FU_RAM_GIB == 12
+#include "Mid12.inc"
+#elif TB710FU_RAM_GIB == 8
   {"RAM_Mid0",            0x880000000, 0x2FB00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,  WRITE_BACK_XN},
   {"RAM_Mid1",            0x8B0000000, 0x09F00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,  WRITE_BACK_XN},
   {"RAM_High",            0x8C0000000, 0x140000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+#else
+#error "Select TB710FU_RAM_GIB=8 or 12 in the board DSC"
+#endif
 
   // Other Memory Regions
   {"IMEM_Base",           0x14680000, 0x0002A000, NoHob,  MMAP_IO, INITIALIZED, Conv,   NS_DEVICE},
