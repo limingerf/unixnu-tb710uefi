@@ -160,7 +160,7 @@ index f0f7650..451a920 100644
  STATIC EFI_HANDLE  mImage;
  UINT64 EFIAPI DarwinCurrentEl (VOID);
  VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes);
-@@ -824,6 +945,8 @@ Boot (
+@@ -1015,6 +1136,8 @@ Boot (
    UINTN                           OutsideOffset;
    UINTN                           OutsideCapacity;
    UINTN                           OutsideCount;
@@ -168,7 +168,7 @@ index f0f7650..451a920 100644
 +  UINTN                           CompressedSize;
    UINT64                          OutsideBytes;
    DARWIN_LOADER_INPUT             Inputs[DARWIN_INPUT_COUNT];
- 
+   BOOLEAN                         ReleaseOutsidePayload;
 @@ -870,6 +993,29 @@ Boot (
    if (EFI_ERROR (Status)) { return Status; }
    Status = ReadFile (Root, Request->KernelPath, KERNEL_LIMIT, &Image, &ImageSize);
