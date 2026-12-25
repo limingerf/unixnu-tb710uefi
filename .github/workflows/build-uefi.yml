@@ -52,6 +52,8 @@ jobs:
       - name: Wire DarwinBootPkg, UniXNUPkg & BaseTools
         run: |
           set -euo pipefail
+          git -C DarwinBoot apply --verbose "$PWD/unixnu-tb710uefi/Patches/0002-darwinboot-lzma-kernel.patch"
+          git -C UniXNU apply --verbose "$PWD/unixnu-tb710uefi/Patches/0003-unixnu-menu-tools.patch" "$PWD/unixnu-tb710uefi/Patches/0005-unixnu-skip-second-menu.patch"
           rm -rf Mu-Silicium/DarwinBootPkg Mu-Silicium/UniXNUPkg
           cp -a DarwinBoot/DarwinBootPkg Mu-Silicium/DarwinBootPkg
           cp -a UniXNU/package/UniXNUPkg Mu-Silicium/UniXNUPkg

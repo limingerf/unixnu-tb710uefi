@@ -1,0 +1,28 @@
+--- a/package/UniXNUPkg/Library/UniXNULib/Main.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Main.c
+@@ -119,6 +119,25 @@
+     );
+ 
+   Countdown = TRUE;
++
++  //
++  // TB710FU already presents its own Chinese boot menu before UniXNURun().
++  // Skip the second UniXNU English menu and boot the default payload directly;
++  // only fall back to UniXNUMenuRun() if booting the default entry fails.
++  //
++  if (Config.EntryCount > 0) {
++    Index = (Config.DefaultIndex < Config.EntryCount) ? Config.DefaultIndex : 0;
++    Entry = &Config.Entries[Index];
++    if ((Entry->Type != UniXNUEntryAction) && (Entry->Confirm == NULL)) {
++      BootCopy = *Entry;
++      UniXNULog ("tb710fu: skipping second menu, booting default entry %u ('%s')", (UINT32)Index, Entry->Title);
++      Status = UniXNUBootEntry (ImageHandle, &Config, &BootCopy);
++      UnicodeSPrint (Ui.Notice, sizeof (Ui.Notice), L"'%s' returned: %r", Entry->Title, Status);
++      UniXNULog ("tb710fu: default entry %u returned %r", (UINT32)Index, Status);
++      gBS->SetWatchdogTimer (0, 0, 0, NULL);
++      Countdown = FALSE;
++    }
++  }
+   for ( ; ;) {
+     Index  = UniXNUMenuRun (&Ui, &Config, Countdown);
+     Entry  = &Config.Entries[Index];
