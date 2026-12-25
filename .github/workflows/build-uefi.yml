@@ -33,7 +33,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: UniXNU/DarwinBoot
-          ref: 65b337aa6306e9235b7fb72c37d0a6e095b3c460
+          ref: 65b337aa6589121f6cea8305eef38aaa5d839146
           path: DarwinBoot
 
       - name: Install EDK2 + CLANGPDB build dependencies
