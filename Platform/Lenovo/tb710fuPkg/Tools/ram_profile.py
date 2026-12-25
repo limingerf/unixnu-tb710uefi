@@ -41,7 +41,7 @@ def verify_maps(data, path, ram_gib):
     if len(data) != 0x300000 or data[40:44] != b'_FVH':
         raise ValueError('Expected a 3 MiB TB710FU FD')
     rows = [(k.encode(), int(a, 16), int(n, 16)) for k, a, n, *_ in ROW.findall(map_source(path, ram_gib))]
-    if len(rows) != 54:
+    if len(rows) != 50:
         raise ValueError('Wrong board table length')
     anchor = struct.pack('<32s', b'RAM_Mid0')
     back = next(i for i, row in enumerate(rows) if row[0] == b'RAM_Mid0') * 72
