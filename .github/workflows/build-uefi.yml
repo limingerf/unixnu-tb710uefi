@@ -17,31 +17,35 @@ jobs:
     timeout-minutes: 35
     steps:
       - name: Checkout unixnu-tb710uefi
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout v7.0.1
         with:
           path: unixnu-tb710uefi
+          persist-credentials: false
 
       - name: Checkout UniXNU/uefi-sheng (Mu-Silicium base + UniXNUPkg)
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout v7.0.1
         with:
           repository: UniXNU/uefi-sheng
           ref: 66421cb7bb5694843aec8de1ca3d1de4c20cca38
           submodules: recursive
           path: Mu-Silicium
+          persist-credentials: false
 
       - name: Checkout UniXNU/DarwinBoot (32 MiB 16K-aligned)
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout v7.0.1
         with:
           repository: UniXNU/DarwinBoot
           ref: 65b337aa6589121f6cea8305eef38aaa5d839146
           path: DarwinBoot
+          persist-credentials: false
 
       - name: Checkout UniXNU/UniXNU (UniXNUPkg)
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # actions/checkout v7.0.1
         with:
           repository: UniXNU/UniXNU
           ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
           path: UniXNU
+          persist-credentials: false
 
       - name: Install EDK2 + CLANGPDB build dependencies
         run: |
@@ -76,7 +80,7 @@ jobs:
           TB710FU_RAM_GIB=12 bash ./Scripts/build.sh
 
       - name: Upload 8G & 12G UEFI artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # actions/upload-artifact v7.0.2
         with:
           name: tb710fu-uefi-8g-12g-${{ github.run_id }}
           path: |
