@@ -27,6 +27,16 @@ esac
 [ -d "$MU_ROOT/Binaries/tb710fu" ] || { echo "找不到厂商二进制目录：$MU_ROOT/Binaries/tb710fu" >&2; exit 1; }
 [ -x "$LLVM_BIN/clang" ]      || { echo "找不到 clang：$LLVM_BIN" >&2; exit 1; }
 
+# 16 KiB 页内核要求 DarwinBoot 以 32 MiB L2 block 对齐内核物理加载基址（UniXNU/DarwinBoot 65b337aa+）
+DARWINBOOT_C=""
+for _dir in "$MU_ROOT/DarwinBootPkg" "$MU_ROOT/Platforms/Lenovo/DarwinBootPkg" "$MU_ROOT/Common/Mu/DarwinBootPkg" "$REPO_ROOT/DarwinBootPkg"; do
+  if [ -f "$_dir/Driver/DarwinBoot.c" ]; then DARWINBOOT_C="$_dir/Driver/DarwinBoot.c"; break; fi
+done
+if [ -n "$DARWINBOOT_C" ] && ! grep -Eq '^[[:space:]]*#[[:space:]]*define[[:space:]]+BLOCK_SIZE[[:space:]]+SIZE_32MB' "$DARWINBOOT_C"; then
+  echo "DarwinBootPkg 过旧（$DARWINBOOT_C）：需要 UniXNU/DarwinBoot 65b337aa 或更新版本（BLOCK_SIZE = SIZE_32MB）；旧版 2 MiB 对齐会导致 16 KiB 页内核在交接后黑屏" >&2
+  exit 1
+fi
+
 # 把本仓库的包挂进 Mu 的 Platforms/Lenovo 下（Mu 的 DSC 用相对路径引用）
 PKG_LINK="$MU_ROOT/Platforms/Lenovo/tb710fuPkg"
 if [ -L "$PKG_LINK" ] || [ -e "$PKG_LINK" ]; then
