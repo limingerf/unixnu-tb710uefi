@@ -36,17 +36,25 @@ jobs:
           ref: 65b337aa6589121f6cea8305eef38aaa5d839146
           path: DarwinBoot
 
+      - name: Checkout UniXNU/UniXNU (UniXNUPkg)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+          path: UniXNU
+
       - name: Install EDK2 + CLANGPDB build dependencies
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y clang lld llvm nasm acpica-tools uuid-dev build-essential python3-venv
 
-      - name: Wire DarwinBootPkg & BaseTools
+      - name: Wire DarwinBootPkg, UniXNUPkg & BaseTools
         run: |
           set -euo pipefail
-          rm -rf Mu-Silicium/DarwinBootPkg
+          rm -rf Mu-Silicium/DarwinBootPkg Mu-Silicium/UniXNUPkg
           cp -a DarwinBoot/DarwinBootPkg Mu-Silicium/DarwinBootPkg
+          cp -a UniXNU/package/UniXNUPkg Mu-Silicium/UniXNUPkg
           make -C Mu-Silicium/Mu_Basecore/BaseTools/Source/C -j"$(nproc)"
           mkdir -p Mu-Silicium/Conf
           for f in target.txt tools_def.txt build_rule.txt; do
