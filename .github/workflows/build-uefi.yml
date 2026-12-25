@@ -1,0 +1,78 @@
+name: Build TB710FU UEFI (8G + 12G)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tb710fu-uefi-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build 8 GiB & 12 GiB SILICIUM_UEFI.fd (32 MiB 16K DarwinBoot)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout unixnu-tb710uefi
+        uses: actions/checkout@v4
+        with:
+          path: unixnu-tb710uefi
+
+      - name: Checkout UniXNU/uefi-sheng (Mu-Silicium base + UniXNUPkg)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: 66421cb7bb5694843aec8de1ca3d1de4c20cca38
+          submodules: recursive
+          path: Mu-Silicium
+
+      - name: Checkout UniXNU/DarwinBoot (32 MiB 16K-aligned)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/DarwinBoot
+          ref: 65b337aa6306e9235b7fb72c37d0a6e095b3c460
+          path: DarwinBoot
+
+      - name: Install EDK2 + CLANGPDB build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm nasm acpica-tools uuid-dev build-essential python3-venv
+
+      - name: Wire DarwinBootPkg & BaseTools
+        run: |
+          set -euo pipefail
+          rm -rf Mu-Silicium/DarwinBootPkg
+          cp -a DarwinBoot/DarwinBootPkg Mu-Silicium/DarwinBootPkg
+          make -C Mu-Silicium/Mu_Basecore/BaseTools/Source/C -j"$(nproc)"
+          mkdir -p Mu-Silicium/Conf
+          for f in target.txt tools_def.txt build_rule.txt; do
+            if [ ! -f "Mu-Silicium/Conf/$f" ]; then
+              cp "Mu-Silicium/Mu_Basecore/BaseTools/Conf/${f%.txt}.template" "Mu-Silicium/Conf/$f"
+            fi
+          done
+
+      - name: Build 8 GiB and 12 GiB SILICIUM_UEFI.fd
+        run: |
+          set -euo pipefail
+          LLVM_BIN="$(dirname "$(command -v clang)")"
+          export MU_ROOT="$PWD/Mu-Silicium"
+          export LLVM_BIN
+          cd unixnu-tb710uefi
+          TB710FU_RAM_GIB=8 bash ./Scripts/build.sh
+          TB710FU_RAM_GIB=12 bash ./Scripts/build.sh
+
+      - name: Upload 8G & 12G UEFI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tb710fu-uefi-8g-12g-${{ github.run_id }}
+          path: |
+            unixnu-tb710uefi/Artifacts/SILICIUM_UEFI.fd
+            unixnu-tb710uefi/Artifacts/SILICIUM_UEFI.fd.sha256
+            unixnu-tb710uefi/Artifacts/12gb/SILICIUM_UEFI.fd
+            unixnu-tb710uefi/Artifacts/12gb/SILICIUM_UEFI.fd.sha256
+          if-no-files-found: error
+          retention-days: 7

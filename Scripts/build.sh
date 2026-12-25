@@ -24,7 +24,7 @@ case "$RAM_GIB" in
 esac
 
 [ -d "$MU_ROOT/Mu_Basecore" ] || { echo "找不到 Mu-Silicium 源码树：$MU_ROOT" >&2; exit 1; }
-[ -d "$MU_ROOT/Binaries/tb710fu" ] || { echo "找不到厂商二进制目录：$MU_ROOT/Binaries/tb710fu" >&2; exit 1; }
+[ "${TB710FU_ENABLE_UFS:-0}" = "0" ] || [ -d "$MU_ROOT/Binaries/tb710fu" ] || { echo "找不到厂商二进制目录：$MU_ROOT/Binaries/tb710fu" >&2; exit 1; }
 [ -x "$LLVM_BIN/clang" ]      || { echo "找不到 clang：$LLVM_BIN" >&2; exit 1; }
 
 # 16 KiB 页内核要求 DarwinBoot 以 32 MiB L2 block 对齐内核物理加载基址（UniXNU/DarwinBoot 65b337aa+）
