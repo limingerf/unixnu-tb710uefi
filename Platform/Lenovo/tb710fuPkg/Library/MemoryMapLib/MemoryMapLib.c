@@ -20,8 +20,6 @@ gMemoryDescriptor[] = {
   // 0x84A00000..0x9AFFFFFF (358 MiB) is free System RAM; PIL starts at 0x9B000000.
   {"RAM_Low0",            0x84A00000, 0x16600000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
   {"PIL_Reserved",        0x9B000000, 0x06F80000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
-  // 0xA2000000..0xA35FFFFF (22 MiB, 512 KiB clear of PIL_Reserved) is pure unreserved System RAM.
-  {"RAM_Low_A200",        0xA2000000, 0x01600000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
   {"Display_Demura",      0xA3600000, 0x02B00000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH_XN},
   {"DBI_Dump",           0xA6100000, 0x00F00000, NoHob,  MMAP_IO, INITIALIZED, Conv,   UNCACHED_UNBUFFERED_XN},
   {"FD_Reserved",         0xA7000000, 0x00100000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},
@@ -46,8 +44,6 @@ gMemoryDescriptor[] = {
   {"TZApps_Reserved",     0xD8800000, 0x093B0000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
   // 0xE1BB0000..0xF37FFFFF (284 MiB) is free System RAM below trust_ui_vm_region@f3800000.
   {"RAM_Low3",            0xE1BB0000, 0x11C50000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
-  // 0xFC800000..0xFF7FFFFF (48 MiB) is pure unreserved System RAM between oem_vm_region and llcc_lpi_region.
-  {"RAM_Low_FC80",        0xFC800000, 0x03000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
 #if TB710FU_RAM_GIB == 12
 #include "Mid12.inc"
 #elif TB710FU_RAM_GIB == 8
