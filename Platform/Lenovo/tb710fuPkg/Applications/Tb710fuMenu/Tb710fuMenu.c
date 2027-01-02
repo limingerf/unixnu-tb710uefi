@@ -39,6 +39,7 @@
 #include "Tb710fuTarget.h"
 #include "Tb710fuMenuReturn.h"
 #include "Tb710fuMenuConfig.h"
+#include "Tb710fuEdlCookie.h"
 
 typedef enum {
   ACTION_BOOT,
@@ -915,6 +916,66 @@ BootToBootloaderFastboot (
 }
 
 STATIC
+INT64
+MenuDisableSdi (
+  VOID
+  )
+{
+  INT64  Rc;
+
+  // qcom_scm_disable_sdi: QCOM_SCM_SVC_BOOT(0x01), cmd=0x09, 2 value args (1, 0).
+  Rc = MenuSmc4 (0xC2000109ULL, 2ULL, 1ULL, 0ULL, NULL);
+  if (Rc != 0) {
+    Rc = MenuSmc4 (0x82000109ULL, 2ULL, 1ULL, 0ULL, NULL);
+  }
+  return Rc;
+}
+
+STATIC
+VOID
+MenuPrepareTargetResetState (
+  VOID
+  )
+{
+  UINT64  OldVal  = 0;
+  UINT64  NewVal  = 0;
+  UINT64  ReadFn  = 0xC2000501ULL;
+  UINT64  WriteFn = 0xC2000502ULL;
+  UINT32  Want;
+  INT64   Rc;
+  INT64   SdiRc;
+  CHAR8   Line[96];
+
+  // Stock uefi_a arms SDI (SkipDBISetup=0) and may leave ramdump bits in
+  // TCSR_BOOT_MISC_DETECT. Retail Android clears both via qcom-dload-mode;
+  // macOS/Linux do not, so clear them before launching the target OS.
+  SdiRc = MenuDisableSdi ();
+  if (SdiRc == 0) {
+    SerialPrint ("DLOAD: disabled SDI for target OS\r\n");
+  }
+
+  Rc = MenuSmc4 (ReadFn, 1ULL, TB_TCSR_BOOT_MISC_DETECT, 0, &OldVal);
+  if (Rc != 0) {
+    ReadFn  = 0x82000501ULL;
+    WriteFn = 0x82000502ULL;
+    Rc      = MenuSmc4 (ReadFn, 1ULL, TB_TCSR_BOOT_MISC_DETECT, 0, &OldVal);
+  }
+  if ((Rc != 0) || ((OldVal & TB_TCSR_DLOAD_CLEAR_MASK) == 0)) {
+    return;
+  }
+
+  Want = TbDloadClearWant ((UINT32)OldVal);
+  if (MenuSmc4 (WriteFn, 2ULL, TB_TCSR_BOOT_MISC_DETECT, (UINT64)Want, NULL) == 0) {
+    if (MenuSmc4 (ReadFn, 1ULL, TB_TCSR_BOOT_MISC_DETECT, 0, &NewVal) != 0) {
+      NewVal = Want;
+    }
+    AsciiSPrint (Line, sizeof (Line), "DLOAD: cleared tcsr=0x%08x->0x%08x\r\n",
+                 (UINT32)OldVal, (UINT32)NewVal);
+    SerialPrint (Line);
+  }
+}
+
+STATIC
 EFI_STATUS
 BootToEdl (
   VOID
@@ -928,31 +989,49 @@ BootToEdl (
   INT64   Rc;
   INT64   Wrc;
   INT64   Rrc;
+  INT64   SdiRc;
+  CHAR8   Line[112];
 
-  Rc = MenuSmc4 (ReadFn, 1ULL, 0x01FD9000ULL, 0, &OldVal);
+  Rc = MenuSmc4 (ReadFn, 1ULL, TB_TCSR_BOOT_MISC_DETECT, 0, &OldVal);
   if (Rc != 0) {
     ReadFn  = 0x82000501ULL;
     WriteFn = 0x82000502ULL;
-    Rc      = MenuSmc4 (ReadFn, 1ULL, 0x01FD9000ULL, 0, &OldVal);
+    Rc      = MenuSmc4 (ReadFn, 1ULL, TB_TCSR_BOOT_MISC_DETECT, 0, &OldVal);
   }
   if (Rc != 0) {
     ShowToastAndWait (L"SCM 拒绝 EDL 请求，留在菜单", UI_COLOR_DANGER, 2500);
     return EFI_DEVICE_ERROR;
   }
 
-  Want = (UINT32)((OldVal & ~1ULL) | 1ULL);
-  Wrc  = MenuSmc4 (WriteFn, 2ULL, 0x01FD9000ULL, (UINT64)Want, NULL);
-  Rrc  = MenuSmc4 (ReadFn, 1ULL, 0x01FD9000ULL, 0, &NewVal);
-  if ((Wrc != 0) || (Rrc != 0) || ((NewVal & 1ULL) == 0)) {
+  // Clear ramdump bits (0x10/0x20) and EDL timeout bit (0x1000) while setting
+  // bit 0 (USB EDL), matching stock qcom-dload-mode and xbl boot_ramdump.c.
+  Want = TbEdlCookieWant ((UINT32)OldVal);
+  Wrc  = MenuSmc4 (WriteFn, 2ULL, TB_TCSR_BOOT_MISC_DETECT, (UINT64)Want, NULL);
+  Rrc  = MenuSmc4 (ReadFn, 1ULL, TB_TCSR_BOOT_MISC_DETECT, 0, &NewVal);
+  if ((Wrc != 0) || (Rrc != 0) || !TbEdlCookieValid ((UINT32)NewVal)) {
     ShowToastAndWait (L"SCM 拒绝 EDL 请求，留在菜单", UI_COLOR_DANGER, 2500);
     return EFI_DEVICE_ERROR;
   }
 
+  // Disable SDI before warm reset so stock uefi_a's armed SDI does not
+  // intercept the reset for ~15 s and stall xbl_s_devprg Firehose startup.
+  SdiRc = MenuDisableSdi ();
+  AsciiSPrint (Line, sizeof (Line), "EDL: tcsr=0x%08x->0x%08x sdi=%Ld\r\n",
+               (UINT32)OldVal, (UINT32)NewVal, SdiRc);
+  SerialPrint (Line);
+  (VOID)MenuSetPmk8550RebootMode (0x00U);
   ShowToastAndWait (L"EDL 已置位，正在进入 9008", UI_COLOR_OK, 800);
   StopGaugeForReset ();
   QuiesceUsbForReset ();
-  (VOID)MenuSmc4 (0xC4000012ULL, 0x80000000ULL, 1ULL, 0, NULL);
-  (VOID)MenuSmc4 (0xC4000012ULL, 0x80000001ULL, 1ULL, 0, NULL);
+  // Match stock SM8650 qcom_scm_do_restart (priority 130: owner=OEM, svc=0x09,
+  // cmd=0x22) followed by architectural PSCI SYSTEM_RESET2(0, 0) fallback.
+  DisableInterrupts ();
+  (VOID)MenuSmc4 (0xC3000922ULL, 0ULL, 0ULL, 0ULL, NULL);
+  (VOID)MenuSmc4 (0x83000922ULL, 0ULL, 0ULL, 0ULL, NULL);
+  (VOID)MenuSmc4 (0xC4000012ULL, 0ULL, 0ULL, 0ULL, NULL);
+  (VOID)MenuSmc4 (0xC4000012ULL, 0x80000000ULL, 1ULL, 0ULL, NULL);
+  (VOID)MenuSmc4 (0xC4000012ULL, 0x80000001ULL, 1ULL, 0ULL, NULL);
+  EnableInterrupts ();
   MenuPsciColdReset ();
   return EFI_SUCCESS;
 }
@@ -1510,6 +1589,7 @@ BootDefaultSystem (VOID)
   } else if (!PrepareHandoff (TbReturnTarget)) {
     return EFI_ABORTED;
   } else {
+    MenuPrepareTargetResetState ();
     Status = Tb710fuStartTarget (mBootVolume);
   }
   AsciiSPrint (Log, sizeof (Log), TB_TARGET_NAME " returned %r; staying in menu\r\n", Status);
@@ -2441,6 +2521,7 @@ UefiMain (
     if ((mChargerEnabled && ChargerPon) || (mBootPath != TbMenuNormal)) {
       return EFI_ABORTED;
     }
+    MenuPrepareTargetResetState ();
     return Tb710fuStartTarget (mBootVolume);
   }
 
